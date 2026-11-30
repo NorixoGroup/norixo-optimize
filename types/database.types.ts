@@ -5621,6 +5621,10 @@ export type Database = {
         Returns: boolean
       }
       is_workspace_owner: { Args: { p_workspace: string }; Returns: boolean }
+      list_backlink_contact_selections_for_resume: {
+        Args: { p_workspace_id: string; p_limit: number }
+        Returns: { id: string; promotion_application_id: string; source_autonomy_run_id: string; source_resolution_task_id: string; selected_contact_id: string; decision_status: string; decided_by: string }[]
+      }
       record_backlink_contact_selection_decision: {
         Args: { p_workspace_id: string; p_promotion_application_id: string; p_source_resolution_task_id: string; p_selected_contact_id: string | null; p_expected_candidate_fingerprint: string; p_idempotency_key: string; p_reason_code: string; p_confirmed: boolean }
         Returns: { decision_id: string; disposition: string }[]

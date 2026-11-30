@@ -92,10 +92,10 @@ export async function listContactSelectedDecisionsForResume(
   decisionStatus: "contact_selected" | "promotion_rejected";
   decidedBy: string;
 }>> {
-  const { data, error } = await client.from("backlink_contact_selection_decisions")
-    .select("id,promotion_application_id,source_autonomy_run_id,source_resolution_task_id,selected_contact_id,decision_status,decided_by")
-    .eq("workspace_id", workspaceId).eq("decision_status", "contact_selected")
-    .order("decided_at", { ascending: true }).limit(limit);
+  const { data, error } = await client.rpc("list_backlink_contact_selections_for_resume", {
+    p_workspace_id: workspaceId,
+    p_limit: limit,
+  });
   if (error != null) throw normalizeBacklinkRepositoryError("listContactSelectedDecisionsForResume", error);
   return (data ?? []).map((row) => ({
     id: row.id,
