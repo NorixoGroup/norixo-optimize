@@ -70,7 +70,7 @@ function makeRaceSafeStore<V extends { id: string }>(makeValue: (seq: number) =>
 }
 
 function makeRunStore() {
-  const store = makeRaceSafeStore((seq) => ({ id: `run-${seq}`, input: undefined as unknown }));
+  const store = makeRaceSafeStore((seq) => ({ id: `run-${seq}`, status: "queued" as const, input: undefined as unknown }));
   return {
     all: store.byKey,
     createOrGetRun: async (input: { idempotencyKey: string; input: unknown }) => {

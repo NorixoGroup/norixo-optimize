@@ -1,4 +1,5 @@
-import type { CreateAutomationRunInput, CreateAutomationTaskInput } from "./types";
+import type { AutomationRunStatus, CreateAutomationRunInput, CreateAutomationTaskInput } from "./types";
+import { BacklinkRepositoryError } from "@/lib/backlinks/repositories/errors";
 import { buildContactValidationTask } from "./backlink-autonomy-foundation";
 import type { BacklinkPromotionResolutionControl } from "./backlink-promotion-resolution-entry";
 
@@ -43,13 +44,21 @@ export function extractContactResolutionTaskScope(input: unknown): ContactResolu
   return { domainId, opportunityId };
 }
 
+export type ContactSelectionResumeRun = { id: string; status: AutomationRunStatus };
+
 export type ContactSelectionResumeDependencies = {
   getResolutionTask: (workspaceId: string, runId: string, taskId: string) => Promise<ContactResolutionTaskRecord | null>;
-  createOrGetRun: (input: CreateAutomationRunInput) => Promise<{ kind: "created" | "existing"; run: { id: string } }>;
+  createOrGetRun: (input: CreateAutomationRunInput) => Promise<{ kind: "created" | "existing"; run: ContactSelectionResumeRun }>;
   createOrGetTask: (input: CreateAutomationTaskInput) => Promise<{ kind: "created" | "existing"; task: { id: string } }>;
+  /**
+   * Re-reads the resume run, workspace-scoped, after a task INSERT was rejected
+   * by trg_automation_tasks_integrity. Without it, such a rejection is never
+   * interpreted and is rethrown unchanged (fail closed).
+   */
+  getRun?: (workspaceId: string, runId: string) => Promise<ContactSelectionResumeRun | null>;
 };
 
-export type ContactSelectionResumeOutcome = "disabled" | "blocked" | "run_created" | "run_existing";
+export type ContactSelectionResumeOutcome = "disabled" | "blocked" | "run_created" | "run_existing" | "run_terminal";
 
 export type ContactSelectionResumeResult = {
   decisionId: string;
@@ -57,10 +66,34 @@ export type ContactSelectionResumeResult = {
   reason: string;
   runId: string | null;
   taskId: string | null;
+  /** Set only for `run_terminal`: the terminal status actually read. */
+  runStatus?: AutomationRunStatus;
 };
 
 function stopped(outcome: "disabled" | "blocked", decisionId: string, reason: string): ContactSelectionResumeResult {
   return { decisionId, outcome, reason, runId: null, taskId: null };
+}
+
+function isActiveRunStatus(status: string): boolean {
+  return status === "queued" || status === "running";
+}
+
+function terminal(decisionId: string, run: ContactSelectionResumeRun): ContactSelectionResumeResult {
+  return { decisionId, outcome: "run_terminal", reason: "RESUME_RUN_ALREADY_TERMINAL", runId: run.id, taskId: null, runStatus: run.status };
+}
+
+/**
+ * Narrowly matches trg_automation_tasks_integrity's RAISE (SQLSTATE P0001),
+ * which the repository normalizes to DATABASE. It is only a candidate signal:
+ * the caller must still confirm the run's real state before treating it as
+ * benign. Any other P0001 or DATABASE error is never matched.
+ */
+function isTaskRunStateRejection(error: unknown): boolean {
+  if (!(error instanceof BacklinkRepositoryError) || error.code !== "DATABASE") return false;
+  const cause = error.cause;
+  if (typeof cause !== "object" || cause == null) return false;
+  const { code, message } = cause as { code?: unknown; message?: unknown };
+  return code === "P0001" && typeof message === "string" && message.includes("AUTOMATION_TASK_RUN_WORKSPACE_OR_STATE_MISMATCH");
 }
 
 /**
@@ -122,6 +155,11 @@ export async function resumeBacklinkContactSelectionDecision(
     },
   });
 
+  // Once the resume run has reached a terminal state the decision has been
+  // carried forward: the integrity trigger would reject any new task, and the
+  // run must neither be reopened nor handed to the worker as an active run.
+  if (!isActiveRunStatus(run.run.status)) return terminal(decision.id, run.run);
+
   const validationTask = buildContactValidationTask({
     workspaceId: decision.workspaceId,
     runId: run.run.id,
@@ -131,7 +169,23 @@ export async function resumeBacklinkContactSelectionDecision(
     contactId: decision.selectedContactId,
     scheduledAt: input.scheduledAt,
   });
-  const created = await deps.createOrGetTask(validationTask);
+  let created: Awaited<ReturnType<ContactSelectionResumeDependencies["createOrGetTask"]>>;
+  try {
+    created = await deps.createOrGetTask(validationTask);
+  } catch (error) {
+    // The run may have closed between its read above and this INSERT. Only a
+    // trigger rejection confirmed by a terminal re-read of the same run in the
+    // same workspace is benign; everything else is rethrown unchanged.
+    if (!isTaskRunStateRejection(error) || deps.getRun == null) throw error;
+    let current: ContactSelectionResumeRun | null;
+    try {
+      current = await deps.getRun(decision.workspaceId, run.run.id);
+    } catch {
+      throw error;
+    }
+    if (current == null || current.id !== run.run.id || isActiveRunStatus(current.status)) throw error;
+    return terminal(decision.id, current);
+  }
 
   return {
     decisionId: decision.id,
@@ -170,11 +224,12 @@ export async function runBacklinkContactSelectionResumeTick(
     const decisions = (await deps.listDecisions(control.workspaceId, input.decisionLimitPerWorkspace)).slice().sort((a, b) => a.id.localeCompare(b.id));
     for (const decision of decisions) {
       const result = await resumeBacklinkContactSelectionDecision(
-        { getResolutionTask: deps.getResolutionTask, createOrGetRun: deps.createOrGetRun, createOrGetTask: deps.createOrGetTask },
+        { getResolutionTask: deps.getResolutionTask, createOrGetRun: deps.createOrGetRun, createOrGetTask: deps.createOrGetTask, getRun: deps.getRun },
         { decision, control, scheduledAt: input.scheduledAt },
       );
       results.push(result);
-      if (result.runId != null) resumedRuns.push({ workspaceId: control.workspaceId, runId: result.runId });
+      // A terminal resume run is reported in `results` but never handed to the worker.
+      if (result.runId != null && (result.outcome === "run_created" || result.outcome === "run_existing")) resumedRuns.push({ workspaceId: control.workspaceId, runId: result.runId });
     }
   }
   return { decisionsScanned: results.length, resumedRuns, results };

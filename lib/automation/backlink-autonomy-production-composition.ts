@@ -70,6 +70,11 @@ export type BacklinkAutonomyProductionTickResult = {
   /** Bounded outcome counts and reason codes, safe for scheduler/n8n responses. */
   supervision: { completed: number; blocked: number; rejected: number; retried: number; deadLetter: number; reasonCodes: Readonly<Record<string, number>> };
   contactSelectionResumedRuns: number;
+  /** Contact-selection resume runs already terminal: reported only, never resumed, never counted in `runsFailed`. */
+  contactSelectionTerminalRunsSkipped: number;
+  /** Reason codes only, never record identifiers. */
+  contactSelectionTerminalReasonCodes: Readonly<Record<string, number>>;
+  contactSelectionTerminalStatuses: { completed: number; failed: number; cancelled: number };
   promotionAutoApplied: number;
   /** Runs whose lifecycle/reclaim/worker processing threw; the tick still completed for every other run. */
   runsFailed: number;
@@ -82,6 +87,24 @@ export type BacklinkAutonomyProductionTickResult = {
 };
 
 const SCHEDULER_SKIP_REASON_CODE = /^[A-Z][A-Z0-9_]*$/;
+
+/** Derived only from the resume results already in hand: no extra query, no identifiers. */
+function summarizeContactSelectionTerminalRuns(results: BacklinkContactSelectionResumeTickResult["results"]): Pick<BacklinkAutonomyProductionTickResult, "contactSelectionTerminalRunsSkipped" | "contactSelectionTerminalReasonCodes" | "contactSelectionTerminalStatuses"> {
+  const statuses = { completed: 0, failed: 0, cancelled: 0 };
+  const reasonCodes: Record<string, number> = {};
+  let skipped = 0;
+  for (const result of results) {
+    if (result.outcome !== "run_terminal") continue;
+    skipped += 1;
+    if (SCHEDULER_SKIP_REASON_CODE.test(result.reason)) reasonCodes[result.reason] = (reasonCodes[result.reason] ?? 0) + 1;
+    if (result.runStatus === "completed" || result.runStatus === "failed" || result.runStatus === "cancelled") statuses[result.runStatus] += 1;
+  }
+  return {
+    contactSelectionTerminalRunsSkipped: skipped,
+    contactSelectionTerminalReasonCodes: Object.fromEntries(Object.entries(reasonCodes).sort(([left], [right]) => left.localeCompare(right))),
+    contactSelectionTerminalStatuses: statuses,
+  };
+}
 
 /**
  * The scheduler keeps its internal skip entries diagnostic by appending an
@@ -163,7 +186,7 @@ export async function runBacklinkAutonomyProductionTick(
   input: { at: string; workerId: string },
 ): Promise<BacklinkAutonomyProductionTickResult> {
   if (deps.runtimeConfig().autonomyEnabled !== true) {
-    return { disposition: "disabled", seededRuns: 0, tasksCreated: 0, tasksExisting: 0, reclaimedTasks: 0, workerSteps: 0, workerTerminal: 0, supervision: { completed: 0, blocked: 0, rejected: 0, retried: 0, deadLetter: 0, reasonCodes: {} }, contactSelectionResumedRuns: 0, promotionAutoApplied: 0, runsFailed: 0, runFailures: [], workspacesScanned: 0, promotionsScanned: 0, skipped: {} };
+    return { disposition: "disabled", seededRuns: 0, tasksCreated: 0, tasksExisting: 0, reclaimedTasks: 0, workerSteps: 0, workerTerminal: 0, supervision: { completed: 0, blocked: 0, rejected: 0, retried: 0, deadLetter: 0, reasonCodes: {} }, contactSelectionResumedRuns: 0, ...summarizeContactSelectionTerminalRuns([]), promotionAutoApplied: 0, runsFailed: 0, runFailures: [], workspacesScanned: 0, promotionsScanned: 0, skipped: {} };
   }
   // Runs before the scheduler so a freshly auto-applied promotion is already
   // a canonical applied promotion by the time listCanonicalAppliedPromotions
@@ -218,7 +241,7 @@ export async function runBacklinkAutonomyProductionTick(
       runFailures.push({ workspaceId: run.workspaceId, runId: run.runId, ...describeAutonomyRunError(error) });
     }
   }
-  return { disposition: "completed", seededRuns: seeded.autonomyRunIds.length, tasksCreated: seeded.created, tasksExisting: seeded.existing, reclaimedTasks, workerSteps, workerTerminal, supervision: { ...supervision, reasonCodes: Object.fromEntries(Object.entries(supervision.reasonCodes).sort(([left], [right]) => left.localeCompare(right))) }, contactSelectionResumedRuns: resumed.resumedRuns.length, promotionAutoApplied: promotionAutoApplyOutcomes.filter((outcome) => outcome.outcome === "applied").length, runsFailed, runFailures, ...summarizeBacklinkAutonomySchedulerObservability(seeded) };
+  return { disposition: "completed", seededRuns: seeded.autonomyRunIds.length, tasksCreated: seeded.created, tasksExisting: seeded.existing, reclaimedTasks, workerSteps, workerTerminal, supervision: { ...supervision, reasonCodes: Object.fromEntries(Object.entries(supervision.reasonCodes).sort(([left], [right]) => left.localeCompare(right))) }, contactSelectionResumedRuns: resumed.resumedRuns.length, ...summarizeContactSelectionTerminalRuns(resumed.results), promotionAutoApplied: promotionAutoApplyOutcomes.filter((outcome) => outcome.outcome === "applied").length, runsFailed, runFailures, ...summarizeBacklinkAutonomySchedulerObservability(seeded) };
 }
 
 function blockedHandlers(client: ReturnType<typeof createSupabaseAdminClient>): BacklinkAutonomyDispatcherDependencies {
@@ -433,6 +456,7 @@ export function createBacklinkAutonomyProductionDependencies(): BacklinkAutonomy
           getResolutionTask: (workspaceId, runId, taskId) => getAutomationTaskByIdInRun(client, { workspaceId, runId, taskId }),
           createOrGetRun: (runInput) => createOrGetAutomationRun(client, runInput),
           createOrGetTask: (taskInput) => createOrGetAutomationTask(client, taskInput),
+          getRun: (workspaceId, runId) => getAutomationRunById(client, { workspaceId, runId }),
         },
         {
           workspaceLimit: BACKLINK_CONTACT_SELECTION_RESUME_WORKSPACE_LIMIT,
