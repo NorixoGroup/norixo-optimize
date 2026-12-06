@@ -98,7 +98,7 @@ async function main() {
   assert.deepEqual(disabled, {
     disposition: "disabled", seededRuns: 0, tasksCreated: 0, tasksExisting: 0, reclaimedTasks: 0,
     workerSteps: 0, workerTerminal: 0, supervision: { completed: 0, blocked: 0, rejected: 0, retried: 0, deadLetter: 0, reasonCodes: {} }, contactSelectionResumedRuns: 0, contactSelectionTerminalRunsSkipped: 0, contactSelectionTerminalReasonCodes: {}, contactSelectionTerminalStatuses: { completed: 0, failed: 0, cancelled: 0 }, promotionAutoApplied: 0,
-    runsFailed: 0, runFailures: [], workspacesScanned: 0, promotionsScanned: 0, skipped: {},
+    duplicateRunsSkipped: 0, runsFailed: 0, runFailures: [], workspacesScanned: 0, promotionsScanned: 0, skipped: {},
   });
 
   const completed = await runBacklinkAutonomyProductionTick({
