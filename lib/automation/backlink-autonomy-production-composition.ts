@@ -42,6 +42,23 @@ import { reconcileBacklinkAutonomyRunLifecycle } from "./backlink-autonomy-run-l
 import type { BacklinkAutonomyDispatcherDependencies } from "./backlink-autonomy-dispatcher";
 import type { BacklinkAutonomyIgmsPilotDependencies } from "./backlink-autonomy-igms-pilot";
 
+import {
+  createAutoContactActionLedger, emptyAutoContactSelectionCounters, runAutoContactResumeStep, runAutoContactSelectionStep,
+  type AutoContactActionLane, type AutoContactActionLedger, type AutoContactSelectionCounters, type AutoContactSelectionPorts,
+} from "./backlink-auto-contact-selection-service";
+import {
+  AUTO_CONTACT_CONTINUATION_DEFAULT_BUDGETS, autoContactContinuationWorkspaceWindow, runBacklinkAutoContactContinuationTick,
+  type AutoContactContinuationBudgets, type AutoContactContinuationPorts, type AutoContactContinuationTickResult,
+} from "./backlink-auto-contact-continuation-service";
+import { isBacklinkAutoContactContinuationEnabled, isBacklinkAutoContactSelectionEnabled } from "./backlink-auto-contact-selection-config";
+import { createAutoContactPostgres, readAutoContactPostgresConfig } from "./backlink-auto-contact-postgres";
+import { createAutoContactContinuationPostgresPorts, createAutoContactPostgresPorts } from "./backlink-auto-contact-postgres-ports";
+import type { BacklinkPromotionResolutionControl } from "./backlink-promotion-resolution-entry";
+import { createAutoContactDurablePorts } from "./backlink-auto-contact-durable-ports";
+import { createAutoContactRecoveryPorts } from "./backlink-auto-contact-recovery-ports";
+import { resolveBacklinkAutonomyServiceActor } from "./repositories/backlinkAutonomyServiceActorRepository";
+import { runBacklinkAutoContactDurableStep, type BacklinkAutoContactDurableAccess, type DurableSection } from "./backlink-auto-contact-durable-step";
+
 export const BACKLINK_AUTONOMY_CRON_WORKSPACE_LIMIT = 5;
 export const BACKLINK_AUTONOMY_CRON_PROMOTION_LIMIT = 10;
 export const BACKLINK_AUTONOMY_CRON_WORKER_STEPS_PER_RUN = 3;
@@ -70,11 +87,17 @@ export type BacklinkAutonomyProductionTickResult = {
   /** Bounded outcome counts and reason codes, safe for scheduler/n8n responses. */
   supervision: { completed: number; blocked: number; rejected: number; retried: number; deadLetter: number; reasonCodes: Readonly<Record<string, number>> };
   contactSelectionResumedRuns: number;
+  /** Present only when the optional automatic contact selection dependency is composed. */
+  autoContactSelectionResumedRuns?: number;
+  /** Aggregate counters of the automatic step (no identifier). Present only when the step reported a summary. */
+  autoContact?: BacklinkAutoContactStepSummary;
   /** Contact-selection resume runs already terminal: reported only, never resumed, never counted in `runsFailed`. */
   contactSelectionTerminalRunsSkipped: number;
   /** Reason codes only, never record identifiers. */
   contactSelectionTerminalReasonCodes: Readonly<Record<string, number>>;
   contactSelectionTerminalStatuses: { completed: number; failed: number; cancelled: number };
+  /** Extra occurrences of an already-listed workspaceId/runId pair dropped within this tick (not the number of duplicate groups). Aggregate only. */
+  duplicateRunsSkipped: number;
   promotionAutoApplied: number;
   /** Runs whose lifecycle/reclaim/worker processing threw; the tick still completed for every other run. */
   runsFailed: number;
@@ -87,6 +110,27 @@ export type BacklinkAutonomyProductionTickResult = {
 };
 
 const SCHEDULER_SKIP_REASON_CODE = /^[A-Z][A-Z0-9_]*$/;
+
+/**
+ * R-DUP: the scheduler, the historical resume and the automatic resume may return the same run in one tick. Keeps the
+ * first occurrence of each (workspaceId, runId) pair, in source order; per-tick only, no cache, no identifier kept.
+ * The pair is keyed by a nested Map, so no separator can make two different pairs collide.
+ */
+function dedupeAutonomyTickRuns<T extends { workspaceId: string; runId: string }>(sources: readonly (readonly T[])[]): { runs: T[]; duplicatesSkipped: number } {
+  const seen = new Map<string, Set<string>>();
+  const runs: T[] = [];
+  let duplicatesSkipped = 0;
+  for (const source of sources) {
+    for (const run of source) {
+      let runIds = seen.get(run.workspaceId);
+      if (runIds == null) { runIds = new Set(); seen.set(run.workspaceId, runIds); }
+      if (runIds.has(run.runId)) { duplicatesSkipped += 1; continue; }
+      runIds.add(run.runId);
+      runs.push(run);
+    }
+  }
+  return { runs, duplicatesSkipped };
+}
 
 /** Derived only from the resume results already in hand: no extra query, no identifiers. */
 function summarizeContactSelectionTerminalRuns(results: BacklinkContactSelectionResumeTickResult["results"]): Pick<BacklinkAutonomyProductionTickResult, "contactSelectionTerminalRunsSkipped" | "contactSelectionTerminalReasonCodes" | "contactSelectionTerminalStatuses"> {
@@ -171,6 +215,14 @@ export type BacklinkAutonomyProductionDependencies = {
    */
   resumeContactSelections?: (input: { scheduledAt: string }) => Promise<BacklinkContactSelectionResumeTickResult>;
   /**
+   * Off by default (BACKLINK_AUTO_CONTACT_SELECTION_ENABLED, checked inside the tick itself). Records automatic decisions
+   * only through the authoritative PostgreSQL writer and bridges persisted AUTO_SELECTED decisions into the
+   * contact-validation path. Composed by createBacklinkAutonomyProductionDependencies only when the automatic
+   * selection or continuation flag is on (dedicated PostgreSQL logins are opened lazily). Being wired does not mean
+   * deployed or activated.
+   */
+  autoSelectContacts?: (input: { scheduledAt: string }) => Promise<{ resumedRuns: readonly { workspaceId: string; runId: string }[]; summary?: BacklinkAutoContactStepSummary }>;
+  /**
    * Off by default (BACKLINK_PROMOTION_AUTO_APPLY_ENABLED). Applies at most
    * one strictly Tier A promotion per authorized workspace per tick; every
    * eligibility fact is re-derived and re-authorized by the RPC itself, not
@@ -186,7 +238,7 @@ export async function runBacklinkAutonomyProductionTick(
   input: { at: string; workerId: string },
 ): Promise<BacklinkAutonomyProductionTickResult> {
   if (deps.runtimeConfig().autonomyEnabled !== true) {
-    return { disposition: "disabled", seededRuns: 0, tasksCreated: 0, tasksExisting: 0, reclaimedTasks: 0, workerSteps: 0, workerTerminal: 0, supervision: { completed: 0, blocked: 0, rejected: 0, retried: 0, deadLetter: 0, reasonCodes: {} }, contactSelectionResumedRuns: 0, ...summarizeContactSelectionTerminalRuns([]), promotionAutoApplied: 0, runsFailed: 0, runFailures: [], workspacesScanned: 0, promotionsScanned: 0, skipped: {} };
+    return { disposition: "disabled", seededRuns: 0, tasksCreated: 0, tasksExisting: 0, reclaimedTasks: 0, workerSteps: 0, workerTerminal: 0, supervision: { completed: 0, blocked: 0, rejected: 0, retried: 0, deadLetter: 0, reasonCodes: {} }, contactSelectionResumedRuns: 0, ...summarizeContactSelectionTerminalRuns([]), duplicateRunsSkipped: 0, promotionAutoApplied: 0, runsFailed: 0, runFailures: [], workspacesScanned: 0, promotionsScanned: 0, skipped: {} };
   }
   // Runs before the scheduler so a freshly auto-applied promotion is already
   // a canonical applied promotion by the time listCanonicalAppliedPromotions
@@ -203,13 +255,20 @@ export async function runBacklinkAutonomyProductionTick(
   const resumed = resumeContactSelections == null
     ? { decisionsScanned: 0, resumedRuns: [], results: [] }
     : await resumeContactSelections({ scheduledAt: input.at });
+  const autoSelectContacts = deps.autoSelectContacts;
+  // F1: the automatic step is isolated; whatever it fails on, the worker below still runs
+  let autoSelected: { resumedRuns: readonly { workspaceId: string; runId: string }[]; summary?: BacklinkAutoContactStepSummary } = { resumedRuns: [] };
+  if (autoSelectContacts != null) {
+    try { autoSelected = await autoSelectContacts({ scheduledAt: input.at }); } catch { autoSelected = { resumedRuns: [], summary: failedAutoContactStepSummary() }; }
+  }
   let reclaimedTasks = 0;
   let workerSteps = 0;
   let workerTerminal = 0;
   const supervision = { completed: 0, blocked: 0, rejected: 0, retried: 0, deadLetter: 0, reasonCodes: {} as Record<string, number> };
   let runsFailed = 0;
   const runFailures: BacklinkAutonomyRunFailure[] = [];
-  for (const run of [...seeded.autonomyRuns, ...resumed.resumedRuns]) {
+  const { runs: uniqueRuns, duplicatesSkipped: duplicateRunsSkipped } = dedupeAutonomyTickRuns([seeded.autonomyRuns, resumed.resumedRuns, autoSelected.resumedRuns]);
+  for (const run of uniqueRuns) {
     const now = deps.now ?? (() => new Date().toISOString());
     try {
       // This also repairs historical queued parents whose tasks are already
@@ -241,7 +300,293 @@ export async function runBacklinkAutonomyProductionTick(
       runFailures.push({ workspaceId: run.workspaceId, runId: run.runId, ...describeAutonomyRunError(error) });
     }
   }
-  return { disposition: "completed", seededRuns: seeded.autonomyRunIds.length, tasksCreated: seeded.created, tasksExisting: seeded.existing, reclaimedTasks, workerSteps, workerTerminal, supervision: { ...supervision, reasonCodes: Object.fromEntries(Object.entries(supervision.reasonCodes).sort(([left], [right]) => left.localeCompare(right))) }, contactSelectionResumedRuns: resumed.resumedRuns.length, ...summarizeContactSelectionTerminalRuns(resumed.results), promotionAutoApplied: promotionAutoApplyOutcomes.filter((outcome) => outcome.outcome === "applied").length, runsFailed, runFailures, ...summarizeBacklinkAutonomySchedulerObservability(seeded) };
+  return { disposition: "completed", seededRuns: seeded.autonomyRunIds.length, tasksCreated: seeded.created, tasksExisting: seeded.existing, reclaimedTasks, workerSteps, workerTerminal, supervision: { ...supervision, reasonCodes: Object.fromEntries(Object.entries(supervision.reasonCodes).sort(([left], [right]) => left.localeCompare(right))) }, contactSelectionResumedRuns: resumed.resumedRuns.length, ...summarizeContactSelectionTerminalRuns(resumed.results), duplicateRunsSkipped, ...(autoSelectContacts == null ? {} : { autoContactSelectionResumedRuns: autoSelected.resumedRuns.length, ...(autoSelected.summary == null ? {} : { autoContact: autoSelected.summary }) }), promotionAutoApplied: promotionAutoApplyOutcomes.filter((outcome) => outcome.outcome === "applied").length, runsFailed, runFailures, ...summarizeBacklinkAutonomySchedulerObservability(seeded) };
+}
+
+/* ------------------------------------------------------------------------------------------------------------------
+ * AUTO-CONTACT-ALT-01-C-02-B-04: automatic contact step of the Autonomy tick.
+ * Order per workspace (ARCHITECTURE §5): a) ORCH-01 selection, b+c) continuation (prepared lane, then preparation
+ * lane), d) ORCH-02 resume, e) supervision (inside the continuation call). The step runs BEFORE the worker and never
+ * throws: a failure of the dedicated logins is counted and the worker still runs. OD-4 budgets are enforced by ONE
+ * ledger shared by the lanes. Workspace fairness is STATISTICAL (hash rotation over a bounded, paginated list): it is
+ * NOT durable; activation requires the durable cursor of C-02-B-05.
+ * ---------------------------------------------------------------------------------------------------------------- */
+
+type AutoContactWorkspaceControl = BacklinkPromotionResolutionControl & { workspaceId: string };
+
+/** OD-4 initial limits (owner decision). Reads have their own bounds below. */
+export const BACKLINK_AUTO_CONTACT_STEP_BUDGETS: AutoContactContinuationBudgets = AUTO_CONTACT_CONTINUATION_DEFAULT_BUDGETS;
+export const BACKLINK_AUTO_CONTACT_WORKSPACE_PAGE_SIZE = 100;
+/** 20 pages of 100: a bounded scan. Beyond it the list is flagged truncated (never silently complete). */
+export const BACKLINK_AUTO_CONTACT_WORKSPACE_MAX_PAGES = 20;
+/** Technical deadline for new durable calls inside the step (H4 unknown: conservative, to be confirmed in pre-production). */
+export const BACKLINK_AUTO_CONTACT_STEP_DEADLINE_MS = 30_000;
+
+export type BacklinkAutoContactDedicatedAccess =
+  | { status: "enabled"; selection: AutoContactSelectionPorts; continuation: AutoContactContinuationPorts; close: () => Promise<void> }
+  | { status: "disabled"; reason: string };
+
+export type BacklinkAutoContactStepDependencies = {
+  env?: Readonly<Record<string, string | undefined>>;
+  /** Keyset page over the autonomy-enabled workspaces, ordered by workspace id, strictly after `after`. */
+  listWorkspaceControlsPage: (after: string | null, limit: number) => Promise<readonly AutoContactWorkspaceControl[]>;
+  /** Lazy: nothing is opened before this call, and it is only called when a flag is on. */
+  openDedicatedAccess: () => BacklinkAutoContactDedicatedAccess | Promise<BacklinkAutoContactDedicatedAccess>;
+  now?: () => number;
+  sleep?: (milliseconds: number) => Promise<void>;
+  deadlineMs?: number;
+  budgets?: Partial<AutoContactContinuationBudgets>;
+};
+
+/** Aggregates only: no workspace, decision, run, token, address or message. */
+export type BacklinkAutoContactStepSummary = {
+  disabled: boolean;
+  /** Constant code when the step could not run (dedicated access, workspace list); the worker still ran. */
+  unavailable: string | null;
+  stepFailed: boolean;
+  flags: { selection: boolean; continuation: boolean };
+  /** "durable_cursor": B-05 windows and cursors (the contract of n8n consumers changed here). "statistical_not_durable": the retired B-04 rotation, kept only by the legacy function. */
+  workspaces: { listed: number; pagesRead: number; truncated: boolean; examined: number; failed: number; fairness: "durable_cursor" | "statistical_not_durable" };
+  actions: { used: number; denied: number; byLane: Record<AutoContactActionLane, number>; perWorkspaceLimit: number; totalLimit: number };
+  selection: Omit<AutoContactSelectionCounters, "workspacesExamined" | "resumesListed" | "resumeBegins" | "resumesByOutcome" | "resumeErrors" | "resumeLimitReached"> & { byOutcome: Record<string, number> };
+  resume: { listed: number; byOutcome: Record<string, number>; errors: number; limitReached: boolean; runsHandedToWorker: number };
+  continuation: Omit<AutoContactContinuationTickResult, "disabled">;
+  continuationSkippedNoBudget: number;
+  deadlineReached: boolean;
+  closeFailed: boolean;
+  /** B-05-C only: aggregates of the durable engine (lease, budget, windows, deferrals). Absent on the legacy step. */
+  durable?: DurableSection;
+};
+
+function failedAutoContactStepSummary(): BacklinkAutoContactStepSummary {
+  const summary = emptySummary({ selection: isBacklinkAutoContactSelectionEnabled(), continuation: isBacklinkAutoContactContinuationEnabled() }, BACKLINK_AUTO_CONTACT_STEP_BUDGETS);
+  summary.stepFailed = true;
+  return summary;
+}
+
+const STEP_CODE = /^[A-Z][A-Z0-9_]+$/;
+const addCounts = (target: Record<string, number>, source: Readonly<Record<string, number>>) => {
+  for (const [key, value] of Object.entries(source)) target[key] = (target[key] ?? 0) + value;
+};
+
+function mergeContinuation(total: Omit<AutoContactContinuationTickResult, "disabled">, part: AutoContactContinuationTickResult) {
+  const target = total as unknown as Record<string, unknown>;
+  for (const [key, value] of Object.entries(part)) {
+    if (key === "disabled") continue;
+    if (typeof value === "number") target[key] = (target[key] as number) + value;
+    else if (typeof value === "boolean") target[key] = (target[key] as boolean) || value;
+    else addCounts(target[key] as Record<string, number>, value as Record<string, number>);
+  }
+}
+
+function emptySummary(flags: { selection: boolean; continuation: boolean }, budgets: AutoContactContinuationBudgets): BacklinkAutoContactStepSummary {
+  const counters = emptyAutoContactSelectionCounters();
+  return {
+    disabled: !flags.selection && !flags.continuation, unavailable: null, stepFailed: false, flags,
+    workspaces: { listed: 0, pagesRead: 0, truncated: false, examined: 0, failed: 0, fairness: "statistical_not_durable" },
+    actions: { used: 0, denied: 0, byLane: { selection: 0, preparation: 0, execution: 0 }, perWorkspaceLimit: budgets.actionsPerWorkspace, totalLimit: budgets.actionsTotal },
+    selection: {
+      selectionAttempts: 0, selectionErrors: 0, attemptReportErrors: 0, listErrors: 0, budgetDenied: 0, deadlineReached: false,
+      selectionsByDisposition: counters.selectionsByDisposition, byOutcome: {},
+    },
+    resume: { listed: 0, byOutcome: {}, errors: 0, limitReached: false, runsHandedToWorker: 0 },
+    continuation: emptyContinuation(),
+    continuationSkippedNoBudget: 0, deadlineReached: false, closeFailed: false,
+  };
+}
+
+function emptyContinuation(): Omit<AutoContactContinuationTickResult, "disabled"> {
+  return {
+    aborted: false, workspacesScanned: 0, workspacesFailed: 0, discovered: {}, preparationBegins: {}, preparations: {},
+    executionBegins: {}, executions: {}, actionsUsed: 0, successorsCreated: 0, uncertainOutcomes: 0, replays: 0, reports: 0, reportErrors: 0,
+    leaseFallbacks: 0, acquisitionsUnknown: 0, preTokenErrors: 0, tokenAnomalies: 0, admissibilityUnproven: 0, circuitBreakerTrips: 0,
+    deadlineReached: false, notices: {}, noticesResolved: 0, supervisionErrors: 0, supervisionTruncated: false, errorCodes: {},
+  };
+}
+
+/**
+ * Bounded keyset pagination of the autonomy-enabled workspaces: every workspace past the first 100 is reachable.
+ * Never an unbounded load: at most `maxPages` pages.
+ */
+export async function collectBacklinkAutoContactWorkspaces(
+  listPage: BacklinkAutoContactStepDependencies["listWorkspaceControlsPage"],
+  limits: { pageSize?: number; maxPages?: number } = {},
+): Promise<{ controls: AutoContactWorkspaceControl[]; pagesRead: number; truncated: boolean }> {
+  const pageSize = limits.pageSize ?? BACKLINK_AUTO_CONTACT_WORKSPACE_PAGE_SIZE;
+  const maxPages = limits.maxPages ?? BACKLINK_AUTO_CONTACT_WORKSPACE_MAX_PAGES;
+  const controls: AutoContactWorkspaceControl[] = [];
+  let after: string | null = null;
+  for (let page = 0; page < maxPages; page++) {
+    const rows: readonly AutoContactWorkspaceControl[] = await listPage(after, pageSize);
+    controls.push(...rows);
+    if (rows.length < pageSize) return { controls, pagesRead: page + 1, truncated: false };
+    after = rows[rows.length - 1]!.workspaceId;
+  }
+  return { controls, pagesRead: maxPages, truncated: true };
+}
+
+const LOCAL_BUDGET_REASON = "LOCAL_ACTION_BUDGET_EXHAUSTED";
+
+/**
+ * Ledger gate at the port boundary: the slot is reserved BEFORE the begin call (it may take a lease), and never freed.
+ * A denied call is answered locally with a non-READY disposition and reaches no database.
+ */
+function gateContinuationPorts(
+  base: AutoContactContinuationPorts, control: AutoContactWorkspaceControl, ledger: AutoContactActionLedger, denied: { preparation: number; execution: number },
+): AutoContactContinuationPorts {
+  return {
+    ...base,
+    listWorkspaceControls: async () => [control],
+    beginPreparation: async (workspaceId, decisionId) => {
+      if (!ledger.reserve(workspaceId, "preparation")) { denied.preparation++; return { disposition: "NOT_DUE", attemptId: null, nextAttemptAt: null, reasonCodes: [LOCAL_BUDGET_REASON] }; }
+      return base.beginPreparation(workspaceId, decisionId);
+    },
+    beginAttempt: async (workspaceId, decisionId) => {
+      if (!ledger.reserve(workspaceId, "execution")) { denied.execution++; return { disposition: "NOT_DUE", attemptId: null, nextAttemptAt: null }; }
+      return base.beginAttempt(workspaceId, decisionId);
+    },
+  };
+}
+
+function discount(counts: Record<string, number>, key: string, by: number) {
+  if (by <= 0 || counts[key] == null) return;
+  counts[key] = Math.max(0, counts[key]! - by);
+  if (counts[key] === 0) delete counts[key];
+}
+
+export async function runBacklinkAutoContactAutonomyStep(
+  deps: BacklinkAutoContactStepDependencies,
+  input: { scheduledAt: string },
+): Promise<{ resumedRuns: { workspaceId: string; runId: string }[]; summary: BacklinkAutoContactStepSummary }> {
+  const flags = { selection: isBacklinkAutoContactSelectionEnabled(deps.env), continuation: isBacklinkAutoContactContinuationEnabled(deps.env) };
+  const budgets: AutoContactContinuationBudgets = { ...BACKLINK_AUTO_CONTACT_STEP_BUDGETS, ...deps.budgets };
+  const summary = emptySummary(flags, budgets);
+  const resumedRuns: { workspaceId: string; runId: string }[] = [];
+  // flags absent: zero call of any kind, no connection, no list
+  if (summary.disabled) return { resumedRuns, summary };
+  const now = deps.now ?? Date.now;
+  const deadlineAtMs = now() + (deps.deadlineMs ?? BACKLINK_AUTO_CONTACT_STEP_DEADLINE_MS);
+  const mayStart = () => now() < deadlineAtMs;
+  const ledger = createAutoContactActionLedger({ perWorkspace: budgets.actionsPerWorkspace, total: budgets.actionsTotal });
+  const counters = emptyAutoContactSelectionCounters();
+  let access: BacklinkAutoContactDedicatedAccess | null = null;
+  try {
+    try {
+      access = await deps.openDedicatedAccess();
+    } catch {
+      summary.unavailable = "AUTO_CONTACT_ACCESS_OPEN_FAILED";
+      return { resumedRuns, summary };
+    }
+    if (access.status === "disabled") {
+      summary.unavailable = STEP_CODE.test(access.reason) ? `AUTO_CONTACT_ACCESS_${access.reason}` : "AUTO_CONTACT_ACCESS_DISABLED";
+      return { resumedRuns, summary };
+    }
+    let controls: AutoContactWorkspaceControl[];
+    try {
+      const collected = await collectBacklinkAutoContactWorkspaces(deps.listWorkspaceControlsPage);
+      controls = collected.controls;
+      summary.workspaces.listed = controls.length;
+      summary.workspaces.pagesRead = collected.pagesRead;
+      summary.workspaces.truncated = collected.truncated;
+    } catch {
+      summary.unavailable = "AUTO_CONTACT_WORKSPACE_LIST_FAILED";
+      return { resumedRuns, summary };
+    }
+    const byId = new Map(controls.filter((control) => control.backlinksEnabled === true && control.disabledReason == null && control.backlinkAutonomyEnabled === true).map((control) => [control.workspaceId, control]));
+    const window = autoContactContinuationWorkspaceWindow([...byId.keys()], input.scheduledAt, budgets.workspaces);
+    const sharedSleep = deps.sleep;
+    let continuationStopped = false;
+    for (const id of window) {
+      const control = byId.get(id)!;
+      summary.workspaces.examined++;
+      try {
+        if (flags.selection) {
+          const selections = await runAutoContactSelectionStep(access.selection, { control, ledger, mayStart, counters });
+          for (const selection of selections) {
+            summary.selection.byOutcome[selection.outcome ?? "NONE"] = (summary.selection.byOutcome[selection.outcome ?? "NONE"] ?? 0) + 1;
+          }
+        }
+        if (flags.continuation && !continuationStopped) {
+          if (ledger.remaining(id) <= 0) summary.continuationSkippedNoBudget++;
+          else {
+            const denied = { preparation: 0, execution: 0 };
+            const part = await runBacklinkAutoContactContinuationTick(gateContinuationPorts(access.continuation, control, ledger, denied), {
+              scheduledAt: input.scheduledAt, env: deps.env, deadlineAtMs, now, sleep: sharedSleep,
+              // the ledger is the ceiling: the service-local counters are lifted so they never bind a second time
+              budgets: { workspaces: 1, actionsPerWorkspace: 100, actionsTotal: 100, discoveryLimit: budgets.discoveryLimit, preparationBeginsPerWorkspace: budgets.preparationBeginsPerWorkspace },
+            });
+            discount(part.preparationBegins, "NOT_DUE", denied.preparation);
+            discount(part.executionBegins, "NOT_DUE", denied.execution);
+            mergeContinuation(summary.continuation, part);
+            if (part.aborted || part.circuitBreakerTrips > 0 || part.deadlineReached) continuationStopped = true;
+          }
+        }
+        if (flags.selection) await runAutoContactResumeStep(access.selection, { control, scheduledAt: input.scheduledAt, mayStart, counters, runs: resumedRuns });
+      } catch {
+        // one workspace never blocks the following ones; acquired runs stay in `resumedRuns`
+        summary.workspaces.failed++;
+      }
+    }
+  } catch {
+    summary.stepFailed = true;
+  } finally {
+    if (access?.status === "enabled") {
+      try { await access.close(); } catch { summary.closeFailed = true; }
+    }
+  }
+  const spent = ledger.snapshot();
+  summary.actions.used = spent.used;
+  summary.actions.denied = spent.denied;
+  summary.actions.byLane = spent.byLane;
+  const { selectionAttempts, selectionErrors, attemptReportErrors, listErrors, budgetDenied, selectionsByDisposition } = counters;
+  Object.assign(summary.selection, { selectionAttempts, selectionErrors, attemptReportErrors, listErrors, budgetDenied, selectionsByDisposition });
+  const { resumesListed, resumesByOutcome, resumeErrors, resumeLimitReached } = counters;
+  summary.resume = { listed: resumesListed, byOutcome: resumesByOutcome, errors: resumeErrors, limitReached: resumeLimitReached, runsHandedToWorker: resumedRuns.length };
+  summary.deadlineReached = counters.deadlineReached || summary.continuation.deadlineReached;
+  return { resumedRuns, summary };
+}
+
+/** Keyset page, same gate as the autonomy workspace selector (backlinks and autonomy enabled, no disabled reason). */
+export async function listAutonomyWorkspaceControlsPage(
+  client: ReturnType<typeof createSupabaseAdminClient>, after: string | null, limit: number,
+): Promise<AutoContactWorkspaceControl[]> {
+  let query = client.from("automation_workspace_controls")
+    .select("workspace_id, backlinks_enabled, backlink_autonomy_enabled, disabled_reason")
+    .eq("backlinks_enabled", true).eq("backlink_autonomy_enabled", true).is("disabled_reason", null);
+  if (after != null) query = query.gt("workspace_id", after);
+  const { data, error } = await query.order("workspace_id", { ascending: true }).limit(limit);
+  if (error != null) throw new Error("AUTO_CONTACT_WORKSPACE_PAGE_FAILED");
+  return (data ?? []).map((row) => ({ workspaceId: row.workspace_id, backlinksEnabled: row.backlinks_enabled, backlinkAutonomyEnabled: row.backlink_autonomy_enabled, disabledReason: row.disabled_reason }));
+}
+
+/** Dedicated logins, opened lazily: the pools connect only on the first transaction. */
+function openProductionAutoContactAccess(client: ReturnType<typeof createSupabaseAdminClient>): BacklinkAutoContactDurableAccess {
+  const config = readAutoContactPostgresConfig();
+  if (config.status === "disabled") return { status: "disabled", reason: config.reason };
+  const database = createAutoContactPostgres(config.config);
+  // The writer pool holds ONE connection: lease renewal gets its own instance so that it can progress during a long business call.
+  const leaseDatabase = createAutoContactPostgres(config.config);
+  const orchestration = createAutoContactPostgresPorts(database);
+  const durable = createAutoContactDurablePorts(database);
+  const leasePorts = createAutoContactDurablePorts(leaseDatabase);
+  // the operator-only ports (compatibility page, notes) are deliberately not handed to the orchestration step
+  const continuation: AutoContactContinuationPorts = { ...createAutoContactContinuationPostgresPorts(database), listWorkspaceControls: async () => [] };
+  for (const operatorOnly of ["listSupervisionFirstPage", "recordNote", "listNotes"]) delete (continuation as Record<string, unknown>)[operatorOnly];
+  return {
+    status: "enabled",
+    selection: {
+      ...orchestration,
+      listWorkspaceControls: async () => { throw new Error("AUTO_CONTACT_WORKSPACE_LIST_NOT_PORTED"); },
+      createOrGetRun: (runInput) => createOrGetAutomationRun(client, runInput),
+      createOrGetTask: (taskInput) => createOrGetAutomationTask(client, taskInput),
+    },
+    continuation,
+    durable,
+    recovery: createAutoContactRecoveryPorts(database),
+    getRun: (workspaceId, runId) => getAutomationRunById(client, { workspaceId, runId }),
+    lease: { acquireLease: leasePorts.acquireLease, renewLease: leasePorts.renewLease, releaseLease: leasePorts.releaseLease },
+    close: async () => { const results = await Promise.allSettled([database.close(), leaseDatabase.close()]); if (results.some((r) => r.status === "rejected")) throw new Error("AUTO_CONTACT_CLOSE_FAILED"); },
+  };
 }
 
 function blockedHandlers(client: ReturnType<typeof createSupabaseAdminClient>): BacklinkAutonomyDispatcherDependencies {
@@ -417,7 +762,8 @@ export function createBacklinkAutonomyProductionDependencies(): BacklinkAutonomy
       const dependency = await getAutomationTaskByIdInRun(client, { workspaceId: task.workspaceId, runId: task.runId, taskId: task.dependsOnTaskId });
       return dependency?.output != null && typeof dependency.output === "object" && !Array.isArray(dependency.output) ? dependency.output as Record<string, unknown> : null;
     },
-    getActorUserId: async () => null,
+    // F7: the designated, revocable service actor of the workspace, resolved by the database at every actor-required task; null stays fail-closed.
+    getActorUserId: ({ workspaceId, task }: { workspaceId: string; task: { taskKind: string } }) => resolveBacklinkAutonomyServiceActor(client, { workspaceId, taskKind: task.taskKind }),
     createOrGetTask: (input: any) => createOrGetAutomationTask(client, input),
     completeTask: (input: any) => completeAutomationTask(client, input),
     failTask: (input: any) => failAutomationTask(client, input),
@@ -465,6 +811,12 @@ export function createBacklinkAutonomyProductionDependencies(): BacklinkAutonomy
         },
       );
     },
+    // Composed only when a flag is on: with both absent the tick, its result and its connections are the historical ones.
+    ...(isBacklinkAutoContactSelectionEnabled() || isBacklinkAutoContactContinuationEnabled()
+      ? { autoSelectContacts: (stepInput: { scheduledAt: string }) => runBacklinkAutoContactDurableStep({
+          openDedicatedAccess: () => openProductionAutoContactAccess(client),
+        }, stepInput) }
+      : {}),
     applyPromotionsAuto: async () => {
       if (!isBacklinkPromotionAutoApplyEnabled()) return [];
       return runBacklinkPromotionAutoApplyTick(

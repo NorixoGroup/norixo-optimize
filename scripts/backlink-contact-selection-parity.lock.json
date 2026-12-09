@@ -1,0 +1,13 @@
+{
+  "policyVersion": "auto-contact-selection-v1",
+  "note": "Update ONLY after a green run of scripts/backlink-contact-selection-parity-postgres-harness.sh",
+  "files": {
+    "lib/backlinks/services/autoContactSelection.ts": "cf53f10f0c684d62b0006ef6667805024cf34e21b0f759b0688dec52e734b47b",
+    "lib/backlinks/services/autoContactSelectionAdapter.ts": "ade479f578723c49c6b6ede6168675d18db0dc51c70e206180eed4ba8e7d28da",
+    "lib/backlinks/services/contactSelectionCanonicalSnapshot.ts": "43fdb3ec218aa6c117ef7d9415532700961ed64fb42fffbe1a6afc553cceeef7",
+    "supabase/migrations/20261202400000_add_contact_selection_snapshot.sql": "944cec1f59d769b82f4d5536bab0dc2ca6e0d170fd24cf719bbc59bbe7d4ea56",
+    "supabase/migrations/20261202600000_add_contact_selection_authoritative_evaluator.sql": "a59e50eebb8f6ee7ec76e254440cf0bf9a22ae31f9bbca18358524d40c2898bb",
+    "supabase/migrations/20261203000000_add_canonical_mailbox_undeliverable_exclusion.sql": "330b001e3c60b2872d1a084bf12a358bdefd5d829c9e97c239eac5759bebee84",
+    "supabase/migrations/20261203200000_add_auto_contact_continuation.sql": "8df46ef40398ddb47868697d809a67f01bb5717a49dc5a235532ce9457915359"
+  }
+}
