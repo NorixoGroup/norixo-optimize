@@ -15,6 +15,7 @@ import {
   readAutoContactPostgresConfig, type AutoContactPool, type AutoContactPoolClient, type AutoContactPostgres,
   type AutoContactPostgresConfig,
 } from "../lib/automation/backlink-auto-contact-postgres";
+import { SUPABASE_ROOT_CA_2021_PEM } from "../lib/automation/supabase-root-ca";
 import { createAutoContactPostgresPorts } from "../lib/automation/backlink-auto-contact-postgres-ports";
 import {
   autoContactSelectionResumeRunKey, resumeAutoContactDecision, runBacklinkAutoContactSelectionTick, selectContactAutomatically,
@@ -175,7 +176,11 @@ async function configuration() {
     Object.assign(process.env, { PGHOST: "elsewhere.invalid", PGUSER: "postgres", PGPASSWORD: "other", PGSSLMODE: "no-verify", PGDATABASE: "other", PGPORT: "1" });
     for (const [index, role] of [writerRole, evaluatorRole].entries()) {
       const effective = (new Client(fake.configs[index]!) as unknown as { connectionParameters: Record<string, unknown> }).connectionParameters;
-      assert.deepEqual([effective.host, effective.port, effective.user, effective.database, effective.ssl], ["db.fixture.invalid", 6543, role, "postgres", { rejectUnauthorized: true }]);
+      const ssl = effective.ssl as { rejectUnauthorized?: boolean; ca?: string[]; checkServerIdentity?: unknown };
+      assert.deepEqual([effective.host, effective.port, effective.user, effective.database], ["db.fixture.invalid", 6543, role, "postgres"]);
+      assert.equal(ssl.rejectUnauthorized, true);
+      assert.ok(Array.isArray(ssl.ca) && ssl.ca.includes(SUPABASE_ROOT_CA_2021_PEM), "embedded Supabase root is trusted");
+      assert.equal(ssl.checkServerIdentity, undefined, "default host name verification is kept");
       assert.equal(typeof effective.password, "function");
       assert.equal(fake.configs[index]!.max, 1);
     }

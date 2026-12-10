@@ -1,4 +1,5 @@
 import { Pool, type PoolConfig } from "pg";
+import { supabaseTlsTrustedCertificates } from "./supabase-root-ca";
 
 /**
  * Dedicated server-side PostgreSQL access for the automatic contact selection (AUTO-CONTACT-ALT-01-C-02-B-02).
@@ -160,7 +161,9 @@ function poolConfig(target: AutoContactPostgresTarget, role: string, connectionT
     database: target.database,
     user: target.user,
     password: async () => password,
-    ssl: target.kind === "tls" ? { rejectUnauthorized: true } : false,
+    // Full verification: chain against the public roots plus the embedded Supabase root, and the host name (Node default
+    // checkServerIdentity). No other option can weaken it.
+    ssl: target.kind === "tls" ? { rejectUnauthorized: true, ca: supabaseTlsTrustedCertificates() } : false,
     application_name: role,
     max: 1,
     connectionTimeoutMillis: connectionTimeoutMs,
@@ -173,7 +176,13 @@ function poolConfig(target: AutoContactPostgresTarget, role: string, connectionT
 function dedicatedLogin(target: AutoContactPostgresTarget, role: string, options: Required<Omit<AutoContactPostgresOptions, "createPool">> & Pick<AutoContactPostgresOptions, "createPool">) {
   if (target.kind === "socket" && !target.directory.startsWith("/")) throw new AutoContactPostgresError("AUTO_CONTACT_PG_INVALID_OPTIONS");
   if (target.kind === "tls" && (!target.host || /[%/]/.test(target.host) || !target.password)) throw new AutoContactPostgresError("AUTO_CONTACT_PG_INVALID_OPTIONS");
-  const config = poolConfig(target, role, options.connectionTimeoutMs, options.statementTimeoutMs);
+  let config: PoolConfig;
+  try {
+    config = poolConfig(target, role, options.connectionTimeoutMs, options.statementTimeoutMs);
+  } catch {
+    // The embedded CA failed its integrity check: fail closed with a constant code, never fall back to weaker TLS.
+    throw new AutoContactPostgresError("AUTO_CONTACT_PG_INVALID_OPTIONS");
+  }
   const verified = new WeakSet<AutoContactPoolClient>();
   const watched = new WeakSet<AutoContactPoolClient>();
   let pool: AutoContactPool | null = null;
