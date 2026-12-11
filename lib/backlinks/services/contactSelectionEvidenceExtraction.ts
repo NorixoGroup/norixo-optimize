@@ -106,6 +106,16 @@ function personRecords(html: string): Record<string, unknown>[] {
   return people;
 }
 
+/** A declared employer that cannot be verified as the official site root (other URL, name only, reference) contradicts the relationship. */
+function statesAnotherEmployer(person: Record<string, unknown>, origin: string): boolean {
+  return [person.worksFor].flat().some((organization) => {
+    if (organization == null) return false;
+    const url = typeof organization === "object" ? (organization as Record<string, unknown>).url : null;
+    if (typeof url !== "string") return true;
+    try { const org = new URL(url); return org.origin !== origin || org.pathname !== "/" || org.search !== ""; } catch { return true; }
+  });
+}
+
 /** The published relevance relationship, only if every matching Person that states one states the same one. */
 function relevanceRelationship(matches: readonly Record<string, unknown>[], origin: string): { organizationUrl: string; subjectUrl: string } | null {
   const found = new Map<string, { organizationUrl: string; subjectUrl: string }>();
@@ -130,10 +140,16 @@ export function buildContactSelectionObservationDrafts(input: {
   const origin = `https://${input.domainHostname}`;
   const pages = new Map(input.pages.map((page) => [page.url, page]));
   const drafts = new Map<string, ContactSelectionObservationDraft>();
+  const published = input.pages.flatMap((page) => personRecords(page.body));
   for (const candidate of input.candidates) {
     const email = candidate.email?.trim().toLowerCase();
     const roleTitle = text(candidate.roleTitle);
     if (!email || !roleTitle || roleTitle.length > 200) continue;
+    // a contradiction published on ANY inspected page withholds the relationship from every page
+    const declared = published.filter((person) => text(person.email)?.toLowerCase() === email);
+    const contradicted = declared.some((person) => statesAnotherEmployer(person, origin) || (person.jobTitle != null && text(person.jobTitle) !== roleTitle))
+      // two different subjects anywhere are as ambiguous as two on one page
+      || relevanceRelationship(declared, origin) == null;
     // "mailto" sorts first: one observation per address and page, whatever the number of occurrences
     for (const evidence of [...candidate.evidence].sort((a, b) => a.kind.localeCompare(b.kind))) {
       if (evidence.kind !== "mailto" && evidence.kind !== "visible_email") continue;
@@ -143,7 +159,7 @@ export function buildContactSelectionObservationDrafts(input: {
       if (!(page.url === origin || ["/", "?", "#"].some((mark) => page.url.startsWith(origin + mark)))) continue;
       const matches = personRecords(page.body).filter((person) => text(person.email)?.toLowerCase() === email && text(person.jobTitle) === roleTitle);
       if (matches.length === 0) continue;
-      const contextText = JSON.stringify({ email, jobTitle: roleTitle, ...(relevanceRelationship(matches, origin) ?? {}) });
+      const contextText = JSON.stringify({ email, jobTitle: roleTitle, ...((contradicted ? null : relevanceRelationship(matches, origin)) ?? {}) });
       if (contextText.length > 2000) continue;
       drafts.set(key, { email, roleTitle, contextText, sourceUrl: page.url, evidenceKind: evidence.kind, observedAt: page.observedAt, contentFingerprint: createHash("sha256").update(page.body).digest("hex") });
     }

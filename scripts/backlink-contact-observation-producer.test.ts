@@ -33,6 +33,14 @@ function drafts() {
   for (const incomplete of [{ ...person, worksFor: undefined }, { ...person, knowsAbout: "https://elsewhere.test/a" }]) {
     assert.deepEqual(JSON.parse(build([incomplete])[0]!.contextText), { email, jobTitle: "Editor" }, "relevance is never completed");
   }
+  for (const url of ["https://other-company.test", "https://site.test/clients/other"]) {
+    assert.deepEqual(JSON.parse(build([person, { ...person, worksFor: { url } }])[0]!.contextText), { email, jobTitle: "Editor" }, "a contradictory employer withholds relevance");
+  }
+  const role = { email, jobTitle: "Editor" };
+  for (const other of [{ ...person, worksFor: { name: "Other Company" } }, { ...person, worksFor: "Other Company" }, { ...person, jobTitle: "Intern" }, { ...person, knowsAbout: "https://site.test/other" }]) {
+    assert.deepEqual(build([person, other]).map((d) => JSON.parse(d.contextText)), [role], JSON.stringify(other));
+  }
+  assert.deepEqual(JSON.parse(build([person, { ...person }])[0]!.contextText).subjectUrl, "https://site.test/article", "identical declarations stay accepted");
   pass("observations come only from the official page that publishes address and role together; nothing is completed");
 }
 
@@ -52,9 +60,9 @@ async function refresh() {
   const promotion = { workspaceId: "w", applicationId: "app", runId: "r", promotionTaskId: "p", promotionTaskKind: "backlinks.promotion.preview", promotionTaskStatus: "completed", domainId: "d", opportunityId: "o", actorUserId: "a", applied: true };
   const runs = new Map<string, { id: string; status: string }>([["backlinks-autonomy:promotion:app:paid-mailbox:blocked", { id: "run-1", status: "completed" }]]);
   const tasks: string[] = [];
-  let requested = false;
+  let requested = false, paid = false;
   const deps: any = {
-    runtimeConfig: () => ({ autonomyEnabled: true }),
+    runtimeConfig: () => ({ autonomyEnabled: true, paidMailboxVerificationAuthorized: paid }),
     listWorkspaceControls: async () => [{ workspaceId: "w", backlinksEnabled: true, backlinkAutonomyEnabled: true, disabledReason: null, paidMailboxVerificationAuthorized: false }],
     listAppliedPromotions: async () => [promotion],
     getDomain: async () => ({ id: "d", workspaceId: "w", hostname: "site.example.org" }), getOpportunity: async () => ({ id: "o", workspaceId: "w", domainId: "d" }),
@@ -69,10 +77,12 @@ async function refresh() {
   assert.deepEqual((await tick()).skipped, ["AUTONOMY_RUN_ALREADY_TERMINAL:app"]); assert.deepEqual([tasks.length, runs.size], [0, 1], "a finished resolution stays finished");
   requested = true;
   await tick(); assert.deepEqual([tasks, runs.size], [["run-2"], 2]);
-  assert.ok(runs.has("backlinks-autonomy:promotion:app:paid-mailbox:blocked:evidence-refresh:v1"));
-  runs.get("backlinks-autonomy:promotion:app:paid-mailbox:blocked:evidence-refresh:v1")!.status = "completed";
+  assert.ok(runs.has("backlinks-autonomy:promotion:app:evidence-refresh:v1"));
+  runs.get("backlinks-autonomy:promotion:app:evidence-refresh:v1")!.status = "completed";
   await tick(); assert.deepEqual([tasks.length, runs.size], [1, 2], "the refresh happens exactly once");
-  pass("a finished resolution runs once more only when the owner names its promotion");
+  paid = true; await tick(); runs.get("backlinks-autonomy:promotion:app:paid-mailbox:authorized")!.status = "completed";
+  await tick(); assert.equal([...runs.keys()].filter((key) => key.includes("evidence-refresh")).length, 1, "an authorization change never opens a second refresh");
+  pass("a finished resolution runs once more only when the owner names its promotion, whatever the mailbox authorization");
 }
 
 async function supervision() {
