@@ -220,7 +220,7 @@ function emptyDurableSummary(flags: { selection: boolean; continuation: boolean 
     disabled: !flags.selection && !flags.continuation, unavailable: null, stepFailed: false, flags,
     workspaces: { listed: 0, pagesRead: 0, truncated: false, examined: 0, failed: 0, fairness: "durable_cursor" },
     actions: { used: 0, denied: 0, byLane: { selection: 0, preparation: 0, execution: 0 }, perWorkspaceLimit: AUTO_CONTACT_DURABLE_BUDGET.perWorkspace, totalLimit: AUTO_CONTACT_DURABLE_BUDGET.total },
-    selection: { selectionAttempts: 0, selectionErrors: 0, attemptReportErrors: 0, listErrors: 0, budgetDenied: 0, deadlineReached: false, selectionsByDisposition: c.selectionsByDisposition, byOutcome: {} },
+    selection: { selectionAttempts: 0, selectionErrors: 0, technicalDeferrals: c.technicalDeferrals, attemptReportErrors: 0, listErrors: 0, budgetDenied: 0, deadlineReached: false, selectionsByDisposition: c.selectionsByDisposition, byOutcome: {} },
     resume: { listed: 0, byOutcome: {}, errors: 0, limitReached: false, runsHandedToWorker: 0 },
     continuation: emptyContinuation(),
     continuationSkippedNoBudget: 0, deadlineReached: false, closeFailed: false,
@@ -676,8 +676,8 @@ export async function runBacklinkAutoContactDurableStep(
     const spent = ledger.snapshot();
     summary.actions.used = spent.used; summary.actions.denied = spent.denied; summary.actions.byLane = spent.byLane;
     d.budget = ledger.detail();
-    const { selectionAttempts, selectionErrors, attemptReportErrors, listErrors, budgetDenied, selectionsByDisposition } = counters;
-    Object.assign(summary.selection, { selectionAttempts, selectionErrors, attemptReportErrors, listErrors, budgetDenied, selectionsByDisposition });
+    const { selectionAttempts, selectionErrors, technicalDeferrals, attemptReportErrors, listErrors, budgetDenied, selectionsByDisposition } = counters;
+    Object.assign(summary.selection, { selectionAttempts, selectionErrors, technicalDeferrals, attemptReportErrors, listErrors, budgetDenied, selectionsByDisposition });
     summary.resume = { listed: counters.resumesListed, byOutcome: counters.resumesByOutcome, errors: counters.resumeErrors, limitReached: counters.resumeLimitReached, runsHandedToWorker: resumedRuns.length };
     summary.deadlineReached = counters.deadlineReached || summary.continuation.deadlineReached || d.timing.deadlineReached;
     d.timing.deadlineReached = summary.deadlineReached;

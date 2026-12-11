@@ -45,6 +45,8 @@ export function buildBacklinkAutonomyRun(input: {
   scheduledAt: string;
   /** A paid-verification authorization transition intentionally opens one new, resumable run. */
   paidMailboxVerificationAuthorized?: boolean;
+  /** Explicit owner request: one more resolution of a finished promotion, to collect contact observations. */
+  evidenceRefresh?: boolean;
 }): CreateAutomationRunInput {
   const { promotion } = input;
   return {
@@ -55,7 +57,7 @@ export function buildBacklinkAutonomyRun(input: {
     // explicit reason. Include this binary authorization generation so the
     // next scheduler tick can create exactly one fresh run after an operator
     // explicitly authorizes paid verification, without retrying while closed.
-    idempotencyKey: `backlinks-autonomy:promotion:${promotion.applicationId}:paid-mailbox:${input.paidMailboxVerificationAuthorized === true ? "authorized" : "blocked"}`,
+    idempotencyKey: `backlinks-autonomy:promotion:${promotion.applicationId}:paid-mailbox:${input.paidMailboxVerificationAuthorized === true ? "authorized" : "blocked"}${input.evidenceRefresh === true ? ":evidence-refresh:v1" : ""}`,
     mode: "dry_run",
     triggerSource: "internal",
     requestedBy: promotion.actorUserId,

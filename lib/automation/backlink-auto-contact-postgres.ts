@@ -290,3 +290,28 @@ export function createAutoContactPostgres(config: AutoContactPostgresConfig, opt
     },
   };
 }
+
+/* The observation producer is a third, independent dedicated login: contact resolution writes with it, nothing else. */
+export const CONTACT_OBSERVATION_PRODUCER_ROLE = "norixo_contact_observation_producer";
+export const CONTACT_OBSERVATION_DATABASE_URL_ENV = "BACKLINK_CONTACT_OBSERVATION_DATABASE_URL";
+
+export type ContactObservationPostgresConfigResult =
+  | { status: "enabled"; target: AutoContactPostgresTarget }
+  | { status: "disabled"; reason: `PRODUCER_${TargetProblem}` };
+
+export function readContactObservationPostgresConfig(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): ContactObservationPostgresConfigResult {
+  const target = parseTarget(env[CONTACT_OBSERVATION_DATABASE_URL_ENV]);
+  return typeof target === "string" ? { status: "disabled", reason: `PRODUCER_${target}` } : { status: "enabled", target };
+}
+
+export function createContactObservationPostgres(
+  target: AutoContactPostgresTarget, options: AutoContactPostgresOptions = {},
+): { transaction: AutoContactTransaction; close: () => Promise<void> } {
+  return dedicatedLogin(target, CONTACT_OBSERVATION_PRODUCER_ROLE, {
+    statementTimeoutMs: bounded(options.statementTimeoutMs ?? AUTO_CONTACT_STATEMENT_TIMEOUT_MS, 60_000),
+    connectionTimeoutMs: bounded(options.connectionTimeoutMs ?? AUTO_CONTACT_CONNECTION_TIMEOUT_MS, 30_000),
+    createPool: options.createPool,
+  });
+}

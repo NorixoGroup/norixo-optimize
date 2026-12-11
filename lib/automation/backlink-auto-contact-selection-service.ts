@@ -224,11 +224,15 @@ const PORT_ERROR_ATTEMPT: AutoContactWriterResult = {
   decisionId: null, disposition: "RETRY_LATER", outcome: null, snapshotDigest: null, reasonCodes: [AUTO_CONTACT_SELECTION_PORT_ERROR],
 };
 
+export const AUTO_CONTACT_TECHNICAL_DEFERRAL_CODES = ["CANONICAL_READ_FAILED", "CANONICAL_SNAPSHOT_INVALID"] as const;
+
 export type AutoContactSelectionCounters = {
   workspacesExamined: number;
   selectionAttempts: number;
   selectionsByDisposition: Record<string, number>;
   selectionErrors: number;
+  /** Subset of the deferrals that are NOT a business answer: the canonical facts could not be read or were malformed. */
+  technicalDeferrals: Record<"total" | (typeof AUTO_CONTACT_TECHNICAL_DEFERRAL_CODES)[number], number>;
   attemptReportErrors: number;
   listErrors: number;
   budgetDenied: number;
@@ -243,6 +247,7 @@ export type AutoContactSelectionCounters = {
 export function emptyAutoContactSelectionCounters(): AutoContactSelectionCounters {
   return {
     workspacesExamined: 0, selectionAttempts: 0, selectionsByDisposition: {}, selectionErrors: 0, attemptReportErrors: 0, listErrors: 0,
+    technicalDeferrals: { total: 0, CANONICAL_READ_FAILED: 0, CANONICAL_SNAPSHOT_INVALID: 0 },
     budgetDenied: 0, deadlineReached: false, resumesListed: 0, resumeBegins: 0, resumesByOutcome: {}, resumeErrors: 0, resumeLimitReached: false,
   };
 }
@@ -284,6 +289,9 @@ export async function runAutoContactSelectionStep(
     try {
       const result = await selectContactAutomatically(ports, { workspaceId: control.workspaceId, sourceResolutionTaskId: candidate.sourceResolutionTaskId });
       bump(counters.selectionsByDisposition, result.disposition);
+      const technical = AUTO_CONTACT_TECHNICAL_DEFERRAL_CODES.filter((code) => result.reasonCodes.includes(code));
+      for (const code of technical) counters.technicalDeferrals[code]++;
+      if (technical.length > 0) counters.technicalDeferrals.total++;
       out.push(result);
     } catch {
       counters.selectionErrors++;

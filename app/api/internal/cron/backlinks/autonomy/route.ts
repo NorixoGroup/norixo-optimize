@@ -86,14 +86,14 @@ export function createBacklinkAutonomyCronHandler(deps: CronDependencies) {
       }
       const step = result.disposition === "completed" ? result.autoContact : undefined;
       if (step != null && (step.unavailable != null || step.stepFailed || step.closeFailed || step.deadlineReached || step.workspaces.truncated
-        || step.workspaces.failed > 0 || step.selection.selectionErrors > 0 || step.resume.errors > 0 || step.continuation.workspacesFailed > 0
+        || step.workspaces.failed > 0 || step.selection.selectionErrors > 0 || (step.selection.technicalDeferrals?.total ?? 0) > 0 || step.resume.errors > 0 || step.continuation.workspacesFailed > 0
         || step.continuation.preTokenErrors > 0 || step.continuation.reportErrors > 0 || step.continuation.tokenAnomalies > 0 || step.continuation.circuitBreakerTrips > 0
         || (step.durable != null && (step.durable.lease.lost > 0 || step.durable.lease.renewErrors > 0 || step.durable.lease.unavailable > 0 || step.durable.cursor.commitErrors > 0
           || step.durable.deferrals.writeErrors > 0 || step.durable.deferrals.escalated > 0 || step.durable.recovery.errors > 0 || step.durable.recovery.orphans > 0 || step.durable.recovery.actorMissing > 0 || Object.keys(step.durable.persistenceErrors).length > 0 || step.durable.originUnproven > 0)))) {
         // aggregate counters and constant codes only: no identifier, address, token or message
         console.warn("[automation/backlinks/autonomy/cron] automatic contact step anomalies", {
           unavailable: step.unavailable, stepFailed: step.stepFailed, closeFailed: step.closeFailed, deadlineReached: step.deadlineReached,
-          workspacesTruncated: step.workspaces.truncated, workspacesFailed: step.workspaces.failed, selectionErrors: step.selection.selectionErrors,
+          workspacesTruncated: step.workspaces.truncated, workspacesFailed: step.workspaces.failed, selectionErrors: step.selection.selectionErrors, technicalDeferrals: step.selection.technicalDeferrals,
           resumeErrors: step.resume.errors, continuationWorkspacesFailed: step.continuation.workspacesFailed, preTokenErrors: step.continuation.preTokenErrors,
           reportErrors: step.continuation.reportErrors, tokenAnomalies: step.continuation.tokenAnomalies, circuitBreakerTrips: step.continuation.circuitBreakerTrips,
           ...(step.durable == null ? {} : { leaseLost: step.durable.lease.lost, leaseRenewErrors: step.durable.lease.renewErrors, leaseUnavailable: step.durable.lease.unavailable, cursorCommitErrors: step.durable.cursor.commitErrors,
