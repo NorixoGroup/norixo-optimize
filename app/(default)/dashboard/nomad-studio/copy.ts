@@ -1,11 +1,11 @@
-// Tous les textes de Nomad Studio, en français. Seuls les noms officiels
+// Tous les textes de USINE IA STUDIO, en français. Seuls les noms officiels
 // (YouTube, ElevenLabs, API, OAuth, JSON…) restent tels quels.
 
 export const COPY = {
-  title: "Nomad Studio",
+  title: "USINE IA STUDIO",
   kicker: "Votre usine de production vidéo par IA",
   subtitle: "Pilotez l'ensemble de votre chaîne de production vidéo depuis une seule interface.",
-  navLabel: "Sections de Nomad Studio",
+  navLabel: "Sections de USINE IA STUDIO",
   anchors: [
     ["system", "Système"],
     ["pipeline", "Pipeline"],
@@ -196,7 +196,7 @@ export const COPY = {
   learning: {
     kicker: "Amélioration continue",
     title: "Apprentissage",
-    description: "Vue en lecture seule de la manière dont Nomad Studio apprend. La validation reste toujours humaine.",
+    description: "Vue en lecture seule de la manière dont USINE IA STUDIO apprend. La validation reste toujours humaine.",
     badge: "Lecture seule",
     timelineLabel: "Chronologie de l'apprentissage",
     stages: ["Observations", "Éléments de preuve", "Validées", "Appliquées", "Évolution des prompts"] as const,
@@ -239,7 +239,7 @@ export const COPY = {
       no_target_date: "Aucune date prévue",
     } as Record<string, string>,
     blockerFallback: "Blocage détecté",
-    recommendationOnly: "Simple recommandation : Nomad Studio n'exécute aucune étape.",
+    recommendationOnly: "Simple recommandation : USINE IA STUDIO n'exécute aucune étape.",
     queue: "File d'attente",
     queueEmpty: "Aucune autre vidéo en attente.",
     queueItem: (deadline: string, blockers: number, percent: number) => `Échéance ${deadline} · ${blockers} blocage(s) · ${percent} %`,
@@ -331,8 +331,8 @@ export const COPY = {
   },
   diagnostic: {
     kicker: "Diagnostic de connexion",
-    title: "Nomad Studio indisponible",
-    text: "Nomad Studio nécessite que l'Usine IA Vidéo soit démarrée sur cet ordinateur.",
+    title: "USINE IA STUDIO indisponible",
+    text: "USINE IA STUDIO nécessite que l'Usine IA Vidéo soit démarrée sur cet ordinateur.",
     retry: "Relancer le diagnostic",
     retrying: "Vérification…",
     likelyCause: "Cause probable",
