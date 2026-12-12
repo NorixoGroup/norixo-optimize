@@ -90,6 +90,9 @@ export type ContactSelectionObservationDraft = {
 
 const text = (value: unknown): string | null => (typeof value === "string" ? value.replace(/\s+/g, " ").trim() : null);
 
+const isPersonType = (type: unknown): boolean => type === "Person" || (Array.isArray(type) && type.includes("Person"));
+
+/** Positive evidence only: root objects, root arrays and root @graph members, exactly as before. A nested Person is never positive proof. */
 function personRecords(html: string): Record<string, unknown>[] {
   const $ = load(html);
   const people: Record<string, unknown>[] = [];
@@ -99,11 +102,41 @@ function personRecords(html: string): Record<string, unknown>[] {
     const graph = parsed != null && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>)["@graph"] : null;
     for (const item of (Array.isArray(parsed) ? parsed : Array.isArray(graph) ? graph : [parsed]).slice(0, 50)) {
       if (item == null || typeof item !== "object" || Array.isArray(item)) continue;
-      const type = (item as Record<string, unknown>)["@type"];
-      if (type === "Person" || (Array.isArray(type) && type.includes("Person"))) people.push(item as Record<string, unknown>);
+      if (isPersonType((item as Record<string, unknown>)["@type"])) people.push(item as Record<string, unknown>);
     }
   }
   return people;
+}
+
+// Bounds of the contradiction scan. Exhausting any of them fails closed: the relationship is withheld, never granted.
+const MAX_JSONLD_SCRIPTS = 10, MAX_JSONLD_CHARS = 50_000, MAX_JSONLD_DEPTH = 12, MAX_JSONLD_NODES = 2_000;
+
+/**
+ * Every Person declared anywhere in the page JSON-LD (nested objects, arrays, @graph, ProfilePage.mainEntity ...), used ONLY to detect
+ * contradictions, never as positive proof. `complete` is false when a limit was exhausted or a script was not read, so a contradiction
+ * could be hidden: the caller must then withhold the relationship. Iterative and bounded; the visiting order is irrelevant to the result.
+ */
+function declaredPersons(html: string): { people: Record<string, unknown>[]; complete: boolean } {
+  const $ = load(html);
+  const people: Record<string, unknown>[] = [];
+  const scripts = $("script[type=\"application/ld+json\"]").toArray();
+  let complete = scripts.length <= MAX_JSONLD_SCRIPTS;
+  for (const script of scripts.slice(0, MAX_JSONLD_SCRIPTS)) {
+    const raw = $(script).text();
+    if (raw.length > MAX_JSONLD_CHARS) { complete = false; continue; }
+    if (raw.length === 0) continue;
+    let parsed: unknown; try { parsed = JSON.parse(raw); } catch { continue; }
+    const stack: Array<{ value: unknown; depth: number }> = [{ value: parsed, depth: 0 }];
+    let nodes = 0;
+    while (stack.length > 0) {
+      const { value, depth } = stack.pop()!;
+      if (value == null || typeof value !== "object") continue;
+      if (depth > MAX_JSONLD_DEPTH || ++nodes > MAX_JSONLD_NODES) { complete = false; break; }
+      if (!Array.isArray(value) && isPersonType((value as Record<string, unknown>)["@type"])) people.push(value as Record<string, unknown>);
+      for (const child of Array.isArray(value) ? value : Object.values(value)) stack.push({ value: child, depth: depth + 1 });
+    }
+  }
+  return { people, complete };
 }
 
 /** A declared employer that cannot be verified as the official site root (other URL, name only, reference) contradicts the relationship. */
@@ -140,14 +173,17 @@ export function buildContactSelectionObservationDrafts(input: {
   const origin = `https://${input.domainHostname}`;
   const pages = new Map(input.pages.map((page) => [page.url, page]));
   const drafts = new Map<string, ContactSelectionObservationDraft>();
-  const published = input.pages.flatMap((page) => personRecords(page.body));
+  const scans = input.pages.map((page) => declaredPersons(page.body));
+  const published = scans.flatMap((scan) => scan.people);
+  // an unread or truncated JSON-LD structure may hide a contradiction: withhold rather than grant
+  const scanComplete = scans.every((scan) => scan.complete);
   for (const candidate of input.candidates) {
     const email = candidate.email?.trim().toLowerCase();
     const roleTitle = text(candidate.roleTitle);
     if (!email || !roleTitle || roleTitle.length > 200) continue;
     // a contradiction published on ANY inspected page withholds the relationship from every page
     const declared = published.filter((person) => text(person.email)?.toLowerCase() === email);
-    const contradicted = declared.some((person) => statesAnotherEmployer(person, origin) || (person.jobTitle != null && text(person.jobTitle) !== roleTitle))
+    const contradicted = !scanComplete || declared.some((person) => statesAnotherEmployer(person, origin) || (person.jobTitle != null && text(person.jobTitle) !== roleTitle))
       // two different subjects anywhere are as ambiguous as two on one page
       || relevanceRelationship(declared, origin) == null;
     // "mailto" sorts first: one observation per address and page, whatever the number of occurrences
