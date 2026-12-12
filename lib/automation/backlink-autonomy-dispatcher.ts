@@ -88,7 +88,7 @@ export async function dispatchBacklinkAutonomyTask(
   const value = base(input.task); if (value == null) return { kind: "rejected", reason: "TASK_INPUT_INVALID" };
   if (input.task.taskKind === "backlinks.contact_resolution") {
     const actorUserId = text(fields(input.task)?.actorUserId); if (actorUserId == null) return { kind: "rejected", reason: "TASK_INPUT_INVALID" };
-    return { kind: "executed", taskKind: input.task.taskKind, output: await executeBacklinkContactResolutionTask(deps.resolution, { ...value, actorUserId }) };
+    return { kind: "executed", taskKind: input.task.taskKind, output: await executeBacklinkContactResolutionTask(deps.resolution, { ...value, actorUserId, taskId: input.task.id }) };
   }
   if (value.contactId == null) return { kind: "rejected", reason: "TASK_INPUT_INVALID" };
   if (input.task.taskKind === "backlinks.contact_validation") return { kind: "executed", taskKind: input.task.taskKind, output: await executeBacklinkContactValidationTask(deps.validation, { ...value, contactId: value.contactId }) };

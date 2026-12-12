@@ -6,7 +6,7 @@ const uuid = (v: unknown): v is string => typeof v === "string" && /^[0-9a-f]{8}
 const obj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v != null && !Array.isArray(v);
 const stamp = (v: unknown): v is string => typeof v === "string" && Number.isFinite(Date.parse(v));
 const nullableStamp = (v: unknown): boolean => v === null || stamp(v);
-const reasons = new Set(["ARCHIVED", "DO_NOT_CONTACT", "RECIPIENT_SUPPRESSED", "PRIOR_SOLICITATION", "PRIOR_ATTEMPT", "OUTREACH_DUPLICATE", "MAILBOX_UNDELIVERABLE", "EXCLUDED_IN_CHAIN"]);
+const reasons = new Set(["EMAIL_UNAVAILABLE_OR_INVALID", "ARCHIVED", "DO_NOT_CONTACT", "RECIPIENT_SUPPRESSED", "PRIOR_SOLICITATION", "PRIOR_ATTEMPT", "OUTREACH_DUPLICATE", "MAILBOX_UNDELIVERABLE", "EXCLUDED_IN_CHAIN"]);
 const expectedSources = ["backlink_contacts", "backlink_opportunities", "backlink_domains", "backlink_email_suppressions", "backlink_outreach", "backlink_outreach_attempts", "backlink_contact_mailbox_verifications", "backlink_contact_exclusions"];
 
 /** Internal server dependency: the client must authenticate as the dedicated snapshot login. */
@@ -31,8 +31,11 @@ export function createCanonicalContactSelectionReader(client: RpcClient) {
       const rs = c.eligibility.reasons as string[];
       if ((c.status === "archived" || c.archivedAt !== null) && !rs.includes("ARCHIVED")) return defer("CANONICAL_SNAPSHOT_INVALID");
       if ((c.status === "do_not_contact" || c.doNotContactAt !== null) && !rs.includes("DO_NOT_CONTACT")) return defer("CANONICAL_SNAPSHOT_INVALID");
+      // like the SQL evaluator: a candidate with NO address is ineligible; the reason on any other candidate is incoherent
+      const emailUnavailable = rs.includes("EMAIL_UNAVAILABLE_OR_INVALID");
+      if (emailUnavailable !== (c.email === null)) return defer("CANONICAL_SNAPSHOT_INVALID");
       candidates.push({ id: c.id, email: c.email as string | null, status: rs.includes("ARCHIVED") ? "archived" : c.status, archivedAt: c.archivedAt as string | null, doNotContactAt: c.doNotContactAt as string | null,
-        suppressed: rs.includes("RECIPIENT_SUPPRESSED"), priorSolicitation: rs.includes("PRIOR_SOLICITATION") || rs.includes("PRIOR_ATTEMPT"), duplicate: rs.includes("OUTREACH_DUPLICATE"),
+        suppressed: rs.includes("RECIPIENT_SUPPRESSED") || emailUnavailable, priorSolicitation: rs.includes("PRIOR_SOLICITATION") || rs.includes("PRIOR_ATTEMPT"), duplicate: rs.includes("OUTREACH_DUPLICATE"),
         mailboxUndeliverable: rs.includes("MAILBOX_UNDELIVERABLE"), chainExcluded: rs.includes("EXCLUDED_IN_CHAIN"), observations: obs });
     }
     if (new Set(candidates.map((c) => c.id)).size !== candidates.length) return defer("CANONICAL_SNAPSHOT_INVALID");

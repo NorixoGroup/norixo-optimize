@@ -12,6 +12,7 @@ export type BacklinkAutonomySchedulerDependencies = Omit<BacklinkPromotionResolu
   runtimeConfig: () => BacklinkAutonomyRuntimeConfig;
   listWorkspaceControls: (limit: number) => Promise<readonly AutomationWorkspaceControl[]>;
   listAppliedPromotions: (workspaceId: string, limit: number) => Promise<readonly AppliedBacklinkPromotion[]>;
+  isEvidenceRefreshRequested?: (applicationId: string) => boolean;
 };
 export type BacklinkAutonomySchedulerResult = {
   outcome: "disabled" | "preview" | "applied" | "live_unsupported";
@@ -60,13 +61,12 @@ export async function runBacklinkAutonomyScheduler(
         skipped.push(`RUN_PERSISTENCE_NOT_CONFIGURED:${promotion.applicationId}`);
         continue;
       }
-      const run = mode === "preview"
-        ? null
-        : await deps.createOrGetRun!(buildBacklinkAutonomyRun({
-          promotion,
-          scheduledAt: input.scheduledAt,
-          paidMailboxVerificationAuthorized: control.paidMailboxVerificationAuthorized,
-        }));
+      const runInput = { promotion, scheduledAt: input.scheduledAt, paidMailboxVerificationAuthorized: control.paidMailboxVerificationAuthorized };
+      let run = mode === "preview" ? null : await deps.createOrGetRun!(buildBacklinkAutonomyRun(runInput));
+      // only a FINISHED resolution can be refreshed; the refresh run has its own key, so it happens once
+      if (run != null && !["queued", "running"].includes(run.run.status) && deps.isEvidenceRefreshRequested?.(promotion.applicationId) === true) {
+        run = await deps.createOrGetRun!(buildBacklinkAutonomyRun({ ...runInput, evidenceRefresh: true }));
+      }
       // An existing run already past queued/running can never accept a new task: the
       // trg_automation_tasks_integrity trigger (20260803020000_create_automation_tasks.sql)
       // rejects it unconditionally. A durably applied promotion is rescanned every tick, so

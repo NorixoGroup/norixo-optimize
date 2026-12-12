@@ -222,7 +222,7 @@ const fixed: Scenario[] = [
   { name: "exclusion removes the winner: 100 excluded, 85 alone", candidates: [{ rank: 1, suppressed: true, obs: ed() }, { rank: 2, obs: mm() }] },
   { name: "all candidates excluded -> BLOCKED", candidates: [{ rank: 1, suppressed: true, obs: ed() }, { rank: 2, archived: true, obs: ed() }] },
   { name: "excluded winner + uncertain loser -> DEFERRED", candidates: [{ rank: 1, suppressed: true, obs: ed() }, { rank: 2, obs: [] }] },
-  { name: "UNKNOWN: contact without email (canonical read refuses)", candidates: [{ rank: 1, email: null, obs: [] }] },
+  { name: "contact without email: ineligible on both sides", candidates: [{ rank: 1, email: null, obs: [] }] },
   { name: "UNKNOWN: unknown contact status (canonical read refuses)", candidates: [{ rank: 1, status: "mystery", obs: ed() }] },
   { name: "generic mailbox without editorial role", candidates: [{ rank: 1, email: "info@fixture.test", obs: [{ role: "Writer", ctx: "basic" }] }] },
   { name: "email at another domain (company coherence)", candidates: [{ rank: 1, email: "x.other@elsewhere.test", obs: ed({ url: "https://fixture.test/team" }) }] },
@@ -284,6 +284,11 @@ const fixedB: (Scenario & { sql: [string, number | null] })[] = [
   { name: "B: excluded winner + uncertain loser -> DEFERRED", candidates: [{ rank: 1, obs: ed(), sharedUndeliverable: true }, { rank: 2, obs: [] }], sql: ["DEFERRED", null] },
   { name: "B: undeliverable + historical exclusions combined", candidates: [{ rank: 1, obs: ed(), mailbox: ["undeliverable"], suppressed: true }, { rank: 2, obs: mm(), dnc: true }, { rank: 3, obs: ed(), outreach: "prior" }], sql: ["BLOCKED", null] },
   { name: "B: inconsistent cross-workspace mailbox evidence fails closed", candidates: [{ rank: 1, obs: ed(), inconsistentEvidence: true }, { rank: 2, obs: mm() }], sql: ["DEFERRED", null] },
+  // 20261211090000: no address = ineligible; a malformed address still fails closed
+  { name: "email-less: only candidate -> BLOCKED", candidates: [{ rank: 1, email: null, obs: [] }], sql: ["BLOCKED", null] },
+  { name: "email-less: beside a proven editor, the editor is selected", candidates: [{ rank: 1, email: null, obs: [] }, { rank: 2, obs: ed() }], sql: ["AUTO_SELECTED", 2] },
+  { name: "email-less: beside an unproven candidate -> DEFERRED", candidates: [{ rank: 1, email: null, obs: [] }, { rank: 2, obs: [] }], sql: ["DEFERRED", null] },
+  { name: "malformed address beside a proven editor fails closed", candidates: [{ rank: 1, email: "Not An Address", obs: [] }, { rank: 2, obs: ed() }], sql: ["DEFERRED", null] },
 ];
 const randB = rng(20261203);
 const pickB = <T,>(xs: readonly T[]): T => xs[Math.floor(randB() * xs.length)]!;

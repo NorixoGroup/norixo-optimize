@@ -177,19 +177,23 @@ effective 'ACL inventory 53 = 42 functions, 8 tables, 3 sequences, 18 writer RPC
 effective 'every inventoried object found in the catalogue' "select (select count(*) from public._backlink_auto_contact_continuation_protected_objects())=53 and not exists(select 1 from public._backlink_auto_contact_continuation_expected_objects() e where not exists(select 1 from public._backlink_auto_contact_continuation_protected_objects() o where o.object_kind=e.object_kind and o.object_name=e.object_identity))"
 "${P[@]}" -Atc 'select public._backlink_auto_contact_continuation_assert_acl()' >/dev/null || { echo 'FAIL ALT-01-C not effective: ACL assertion'; exit 1; }
 echo "PASS ALT-01-C effective: existing ACL assertion"
+# AUTO-CONTACT: re-issued canonical eligibility (a contact without any address is ineligible), on top of ALT-01-C.
+"${P[@]}" -f "$ROOT/supabase/migrations/20261211090000_treat_email_less_contact_candidates_as_ineligible.sql" >/dev/null
+"${P[@]}" -Atc 'select public._backlink_auto_contact_continuation_assert_acl()' >/dev/null || { echo 'FAIL ACL assertion after the e-mail-less migration'; exit 1; }
+echo "PASS e-mail-less eligibility migration applied, ACL assertion green"
 # runtime proof: count the calls that reach the anchored evaluator while the matrix runs
 "${P[@]}" -c "alter database postgres set track_functions = 'pl'" >/dev/null
 anchored_calls() { "${P[@]}" -Atc "select pg_sleep(0.5)" >/dev/null; "${P[@]}" -Atc "select coalesce(pg_stat_get_function_calls(to_regprocedure('public._backlink_contact_selection_evaluate_internal(uuid,uuid,timestamptz,uuid)')),0)"; }
 calls_before=$(anchored_calls)
 TEST_PG_SOCKET="$TASK_DIR/socket" TEST_PG_PORT=55432 node --import "$ROOT/node_modules/tsx/dist/loader.mjs" "$ROOT/scripts/backlink-contact-selection-parity.test.ts" 2>&1 | tee "$LOGS/parity-bench.log"
 [[ ${PIPESTATUS[0]} = 0 ]] || { echo 'FAIL parity bench'; exit 1; }
-for expected in 'BENCH-HISTORICAL total=282 identical=282 declaredConservative=0 permissive=0 different=0' 'BENCH total=360 identical=360 declaredConservative=0 permissive=0 different=0'; do
+for expected in 'BENCH-HISTORICAL total=282 identical=282 declaredConservative=0 permissive=0 different=0' 'BENCH total=364 identical=364 declaredConservative=0 permissive=0 different=0'; do
   grep -qxF "$expected" "$LOGS/parity-bench.log" || { echo "FAIL expected bench result missing: $expected"; exit 1; }
 done
 anchored=$(( $(anchored_calls) - calls_before ))
-[[ $anchored -ge 360 ]] || { echo "FAIL only $anchored calls reached the ALT-01-C evaluator during the matrix"; exit 1; }
+[[ $anchored -ge 364 ]] || { echo "FAIL only $anchored calls reached the ALT-01-C evaluator during the matrix"; exit 1; }
 "${P[@]}" -Atc 'select public._backlink_auto_contact_continuation_assert_acl()' >/dev/null || { echo 'FAIL ACL assertion after the matrix'; exit 1; }
-echo "PASS 360/360 identical (282 historical, 78 ALT-01-B) evaluated with ALT-01-C installed: $anchored calls reached the anchored evaluator"
+echo "PASS 364/364 identical (282 historical, 82 ALT-01-B and e-mail-less) evaluated with ALT-01-C installed: $anchored calls reached the anchored evaluator"
 
 echo "=== no side effect: the evaluator never records anything ==="
 SNAP="select md5(coalesce((select jsonb_agg(to_jsonb(t) order by to_jsonb(t)::text)::text from automation_runs t),'')||coalesce((select jsonb_agg(to_jsonb(t) order by to_jsonb(t)::text)::text from automation_tasks t),'')||coalesce((select jsonb_agg(to_jsonb(t) order by to_jsonb(t)::text)::text from backlink_campaigns t),'')||coalesce((select jsonb_agg(to_jsonb(t) order by to_jsonb(t)::text)::text from backlink_outreach t),'')||coalesce((select jsonb_agg(to_jsonb(t) order by to_jsonb(t)::text)::text from backlink_outreach_attempts t),'')||coalesce((select jsonb_agg(to_jsonb(t) order by to_jsonb(t)::text)::text from backlink_contact_selection_decisions t),'')||coalesce((select jsonb_agg(to_jsonb(t) order by to_jsonb(t)::text)::text from backlink_contact_selection_events t),'')||coalesce((select jsonb_agg(to_jsonb(t) order by to_jsonb(t)::text)::text from backlink_auto_contact_decisions t),'')||coalesce((select jsonb_agg(to_jsonb(t) order by to_jsonb(t)::text)::text from backlink_auto_contact_decision_events t),'')||coalesce((select jsonb_agg(to_jsonb(t) order by to_jsonb(t)::text)::text from backlink_auto_contact_decision_refusals t),'')||coalesce((select jsonb_agg(to_jsonb(t) order by to_jsonb(t)::text)::text from backlink_contacts t),'')||coalesce((select jsonb_agg(to_jsonb(t) order by to_jsonb(t)::text)::text from backlink_contact_observations t),''))"

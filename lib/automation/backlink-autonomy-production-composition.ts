@@ -56,6 +56,9 @@ import { createAutoContactContinuationPostgresPorts, createAutoContactPostgresPo
 import type { BacklinkPromotionResolutionControl } from "./backlink-promotion-resolution-entry";
 import { createAutoContactDurablePorts } from "./backlink-auto-contact-durable-ports";
 import { createAutoContactRecoveryPorts } from "./backlink-auto-contact-recovery-ports";
+import { createContactObservationRecorderFromEnv } from "./backlink-contact-observation-producer";
+import { readContactObservationPostgresConfig } from "./backlink-auto-contact-postgres";
+import { readBacklinkContactEvidenceRefreshIds } from "./backlink-contact-evidence-refresh-config";
 import { resolveBacklinkAutonomyServiceActor } from "./repositories/backlinkAutonomyServiceActorRepository";
 import { runBacklinkAutoContactDurableStep, type BacklinkAutoContactDurableAccess, type DurableSection } from "./backlink-auto-contact-durable-step";
 
@@ -386,7 +389,7 @@ function emptySummary(flags: { selection: boolean; continuation: boolean }, budg
     workspaces: { listed: 0, pagesRead: 0, truncated: false, examined: 0, failed: 0, fairness: "statistical_not_durable" },
     actions: { used: 0, denied: 0, byLane: { selection: 0, preparation: 0, execution: 0 }, perWorkspaceLimit: budgets.actionsPerWorkspace, totalLimit: budgets.actionsTotal },
     selection: {
-      selectionAttempts: 0, selectionErrors: 0, attemptReportErrors: 0, listErrors: 0, budgetDenied: 0, deadlineReached: false,
+      selectionAttempts: 0, selectionErrors: 0, technicalDeferrals: counters.technicalDeferrals, attemptReportErrors: 0, listErrors: 0, budgetDenied: 0, deadlineReached: false,
       selectionsByDisposition: counters.selectionsByDisposition, byOutcome: {},
     },
     resume: { listed: 0, byOutcome: {}, errors: 0, limitReached: false, runsHandedToWorker: 0 },
@@ -538,8 +541,8 @@ export async function runBacklinkAutoContactAutonomyStep(
   summary.actions.used = spent.used;
   summary.actions.denied = spent.denied;
   summary.actions.byLane = spent.byLane;
-  const { selectionAttempts, selectionErrors, attemptReportErrors, listErrors, budgetDenied, selectionsByDisposition } = counters;
-  Object.assign(summary.selection, { selectionAttempts, selectionErrors, attemptReportErrors, listErrors, budgetDenied, selectionsByDisposition });
+  const { selectionAttempts, selectionErrors, technicalDeferrals, attemptReportErrors, listErrors, budgetDenied, selectionsByDisposition } = counters;
+  Object.assign(summary.selection, { selectionAttempts, selectionErrors, technicalDeferrals, attemptReportErrors, listErrors, budgetDenied, selectionsByDisposition });
   const { resumesListed, resumesByOutcome, resumeErrors, resumeLimitReached } = counters;
   summary.resume = { listed: resumesListed, byOutcome: resumesByOutcome, errors: resumeErrors, limitReached: resumeLimitReached, runsHandedToWorker: resumedRuns.length };
   summary.deadlineReached = counters.deadlineReached || summary.continuation.deadlineReached;
@@ -591,6 +594,7 @@ function openProductionAutoContactAccess(client: ReturnType<typeof createSupabas
 
 function blockedHandlers(client: ReturnType<typeof createSupabaseAdminClient>): BacklinkAutonomyDispatcherDependencies {
   const unavailable = async () => { throw new Error("BACKLINK_AUTONOMY_DOWNSTREAM_NOT_CONFIGURED"); };
+  const recordObservations = createContactObservationRecorderFromEnv();
   return {
     resolution: {
       getDomain: async (workspaceId, domainId) => getBacklinkDomainById(client, workspaceId, domainId),
@@ -598,6 +602,7 @@ function blockedHandlers(client: ReturnType<typeof createSupabaseAdminClient>): 
       listContactsByDomain: async (workspaceId, domainId) => listBacklinkContactsByDomain(client, workspaceId, domainId),
       createContact: (workspaceId, actorUserId, input) => createContact(client, workspaceId, actorUserId, input),
       resolve: resolveBacklinkContacts,
+      ...(recordObservations == null ? {} : { recordObservations }),
     },
     validation: {
       getDomain: async (workspaceId, domainId) => getBacklinkDomainById(client, workspaceId, domainId),
@@ -749,6 +754,8 @@ export function createBacklinkAutonomyProductionDependencies(): BacklinkAutonomy
     getOpportunity: async (workspaceId: string, opportunityId: string) => { const row = await getBacklinkOpportunityById(client, workspaceId, opportunityId); return { id: row.id, workspaceId: row.workspace_id, domainId: row.domain_id, archivedAt: row.archived_at }; },
     createOrGetRun: (input: any) => createOrGetAutomationRun(client, input),
     createOrGetTask: (input: any) => createOrGetAutomationTask(client, input),
+    // Owner-named historical promotions get ONE new resolution run, and only when it can actually record evidence.
+    isEvidenceRefreshRequested: (applicationId: string) => readContactObservationPostgresConfig().status === "enabled" && readBacklinkContactEvidenceRefreshIds().has(applicationId),
   };
   const workerDependencies = {
     ...handlers,

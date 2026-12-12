@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { load } from "cheerio";
-import { resolveBacklinkContacts, type ContactResolutionFetcher } from "./contactResolutionService";
+import { resolveBacklinkContacts, type ContactResolutionCandidate, type ContactResolutionFetcher } from "./contactResolutionService";
 
 /** Extracted data only. This is not a persisted or authenticated observation. */
 export type ExtractedContactSelectionEvidence = {
@@ -74,4 +74,95 @@ export async function extractContactSelectionEvidence(input: {
     }
   }
   return observations.sort((a, b) => a.email.localeCompare(b.email) || a.sourceUrl.localeCompare(b.sourceUrl) || a.evidenceKind.localeCompare(b.evidenceKind));
+}
+
+/* ------------------------------------------------------------------------------------------------------------------
+ * Production drafts. One draft = one candidate address seen on one official page AND a schema.org Person published ON
+ * THAT SAME PAGE carrying that exact address and the role the resolver retained (null when pages disagree).
+ * Organisation and subject URLs are copied only when the page publishes them: nothing is inferred or completed.
+ * ---------------------------------------------------------------------------------------------------------------- */
+
+export type ContactSelectionPage = { url: string; body: string; observedAt: string };
+export type ContactSelectionObservationDraft = {
+  email: string; roleTitle: string; contextText: string; sourceUrl: string; evidenceKind: "mailto" | "visible_email";
+  observedAt: string; contentFingerprint: string;
+};
+
+const text = (value: unknown): string | null => (typeof value === "string" ? value.replace(/\s+/g, " ").trim() : null);
+
+function personRecords(html: string): Record<string, unknown>[] {
+  const $ = load(html);
+  const people: Record<string, unknown>[] = [];
+  for (const script of $("script[type=\"application/ld+json\"]").toArray().slice(0, 10)) {
+    const raw = $(script).text(); if (raw.length === 0 || raw.length > 50_000) continue;
+    let parsed: unknown; try { parsed = JSON.parse(raw); } catch { continue; }
+    const graph = parsed != null && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>)["@graph"] : null;
+    for (const item of (Array.isArray(parsed) ? parsed : Array.isArray(graph) ? graph : [parsed]).slice(0, 50)) {
+      if (item == null || typeof item !== "object" || Array.isArray(item)) continue;
+      const type = (item as Record<string, unknown>)["@type"];
+      if (type === "Person" || (Array.isArray(type) && type.includes("Person"))) people.push(item as Record<string, unknown>);
+    }
+  }
+  return people;
+}
+
+/** A declared employer that cannot be verified as the official site root (other URL, name only, reference) contradicts the relationship. */
+function statesAnotherEmployer(person: Record<string, unknown>, origin: string): boolean {
+  return [person.worksFor].flat().some((organization) => {
+    if (organization == null) return false;
+    const url = typeof organization === "object" ? (organization as Record<string, unknown>).url : null;
+    if (typeof url !== "string") return true;
+    try { const org = new URL(url); return org.origin !== origin || org.pathname !== "/" || org.search !== ""; } catch { return true; }
+  });
+}
+
+/** The published relevance relationship, only if every matching Person that states one states the same one. */
+function relevanceRelationship(matches: readonly Record<string, unknown>[], origin: string): { organizationUrl: string; subjectUrl: string } | null {
+  const found = new Map<string, { organizationUrl: string; subjectUrl: string }>();
+  for (const person of matches) {
+    const organization = person.worksFor, subject = person.knowsAbout;
+    if (organization == null || typeof organization !== "object" || Array.isArray(organization) || typeof subject !== "string") continue;
+    const organizationUrl = (organization as Record<string, unknown>).url;
+    if (typeof organizationUrl !== "string") continue;
+    try {
+      const org = new URL(organizationUrl), page = new URL(subject);
+      if (org.origin !== origin || page.origin !== origin || page.username || page.password) continue;
+      const value = { organizationUrl: org.origin, subjectUrl: page.href };
+      found.set(JSON.stringify(value), value);
+    } catch { continue; }
+  }
+  return found.size === 1 ? [...found.values()][0]! : null;
+}
+
+export function buildContactSelectionObservationDrafts(input: {
+  domainHostname: string; pages: readonly ContactSelectionPage[]; candidates: readonly ContactResolutionCandidate[];
+}): ContactSelectionObservationDraft[] {
+  const origin = `https://${input.domainHostname}`;
+  const pages = new Map(input.pages.map((page) => [page.url, page]));
+  const drafts = new Map<string, ContactSelectionObservationDraft>();
+  const published = input.pages.flatMap((page) => personRecords(page.body));
+  for (const candidate of input.candidates) {
+    const email = candidate.email?.trim().toLowerCase();
+    const roleTitle = text(candidate.roleTitle);
+    if (!email || !roleTitle || roleTitle.length > 200) continue;
+    // a contradiction published on ANY inspected page withholds the relationship from every page
+    const declared = published.filter((person) => text(person.email)?.toLowerCase() === email);
+    const contradicted = declared.some((person) => statesAnotherEmployer(person, origin) || (person.jobTitle != null && text(person.jobTitle) !== roleTitle))
+      // two different subjects anywhere are as ambiguous as two on one page
+      || relevanceRelationship(declared, origin) == null;
+    // "mailto" sorts first: one observation per address and page, whatever the number of occurrences
+    for (const evidence of [...candidate.evidence].sort((a, b) => a.kind.localeCompare(b.kind))) {
+      if (evidence.kind !== "mailto" && evidence.kind !== "visible_email") continue;
+      const key = `${email}\n${evidence.sourceUrl}`;
+      const page = pages.get(evidence.sourceUrl);
+      if (drafts.has(key) || page == null || evidence.value !== email) continue;
+      if (!(page.url === origin || ["/", "?", "#"].some((mark) => page.url.startsWith(origin + mark)))) continue;
+      const matches = personRecords(page.body).filter((person) => text(person.email)?.toLowerCase() === email && text(person.jobTitle) === roleTitle);
+      if (matches.length === 0) continue;
+      const contextText = JSON.stringify({ email, jobTitle: roleTitle, ...((contradicted ? null : relevanceRelationship(matches, origin)) ?? {}) });
+      if (contextText.length > 2000) continue;
+      drafts.set(key, { email, roleTitle, contextText, sourceUrl: page.url, evidenceKind: evidence.kind, observedAt: page.observedAt, contentFingerprint: createHash("sha256").update(page.body).digest("hex") });
+    }
+  }
+  return [...drafts.values()];
 }

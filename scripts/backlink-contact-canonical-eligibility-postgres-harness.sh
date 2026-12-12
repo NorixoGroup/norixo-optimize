@@ -46,6 +46,8 @@ SQL
 # ALT-01-B: real mailbox verification table, then the canonical undeliverable exclusion and registry.
 "${P[@]}" -f "$ROOT/supabase/migrations/20260924000000_add_backlink_contact_mailbox_verifications.sql"
 "${P[@]}" -f "$ROOT/supabase/migrations/20261203000000_add_canonical_mailbox_undeliverable_exclusion.sql"
+# AUTO-CONTACT: a contact without any address is ineligible (a malformed address still fails closed).
+"${P[@]}" -f "$ROOT/supabase/migrations/20261211090000_treat_email_less_contact_candidates_as_ineligible.sql"
 R=("${P[@]}" -U norixo_contact_eligibility_reader)
 call="select public.read_backlink_contact_selection_eligibility('00000000-0000-4000-8000-000000000001','30000000-0000-4000-8000-000000000001','20000000-0000-4000-8000-000000000001')"
 check() { local label=$1 expected=$2; local value; value=$("${R[@]}" -Atc "$call"); [[ "$value" = *"\"status\": \"$expected\""* ]] || { echo "FAIL $label: $value"; exit 1; }; echo "PASS $label $expected"; }
@@ -62,6 +64,8 @@ other=${call/00000000-0000-4000-8000-000000000001/00000000-0000-4000-8000-000000
 [[ $("${R[@]}" -Atc "$other") = *'INELIGIBLE'* ]] || exit 1; echo 'PASS workspace INELIGIBLE'
 other=${call/20000000-0000-4000-8000-000000000001/20000000-0000-4000-8000-000000000002}
 [[ $("${R[@]}" -Atc "$other") = *'INELIGIBLE'* ]] || exit 1; echo 'PASS opportunity INELIGIBLE'
-"${P[@]}" -c 'update backlink_contacts set email_normalized=null'; check unavailable UNKNOWN
+"${P[@]}" -c 'update backlink_contacts set email_normalized=null'; check unavailable INELIGIBLE
+[[ $("${R[@]}" -Atc "$call") = *'EMAIL_UNAVAILABLE_OR_INVALID'* ]] || { echo 'FAIL unavailable reason'; exit 1; }; echo 'PASS unavailable reason EMAIL_UNAVAILABLE_OR_INVALID'
+"${P[@]}" -c "update backlink_contacts set email_normalized='Not An Address'"; check malformed UNKNOWN
 if "${P[@]}" -U authenticated -Atc "$call" >"$TASK_DIR/denied" 2>&1; then echo 'FAIL unauthorized'; exit 1; fi
 echo 'PASS unauthorized database identity'

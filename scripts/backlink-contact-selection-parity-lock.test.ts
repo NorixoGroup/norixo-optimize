@@ -23,6 +23,8 @@ const FILES = [
   // ALT-01-C: re-issues the SQL evaluator and snapshot (anchored forms, historical wrappers) and adds the continuation.
   // The differential bench must run with this migration installed (temporary launcher of the ALT-01-C harness).
   "supabase/migrations/20261203200000_add_auto_contact_continuation.sql",
+  // AUTO-CONTACT: the EFFECTIVE canonical eligibility is re-issued here (e-mail-less contacts are ineligible)
+  "supabase/migrations/20261211090000_treat_email_less_contact_candidates_as_ineligible.sql",
 ] as const;
 const read = (f: string) => readFileSync(join(ROOT, f), "utf8");
 
@@ -42,6 +44,10 @@ for (const needle of ["reasons:=array_append(reasons,'MAILBOX_UNDELIVERABLE')", 
   "v.result='undeliverable'", "encode(sha256(convert_to(c.email_normalized,'UTF8')),'hex')"]) assert.ok(eligibilitySql.includes(needle), `canonical eligibility changed: ${needle}`);
 for (const needle of ['"MAILBOX_UNDELIVERABLE", "EXCLUDED_IN_CHAIN"]', 'mailboxUndeliverable: rs.includes("MAILBOX_UNDELIVERABLE"), chainExcluded: rs.includes("EXCLUDED_IN_CHAIN")']) assert.ok(reader.includes(needle), `TS reader changed: ${needle}`);
 for (const needle of ["c.suppressed! || c.mailboxUndeliverable! || c.chainExcluded!", "c.mailboxUndeliverable == null || c.chainExcluded == null"]) assert.ok(adapter.includes(needle), `adapter changed: ${needle}`);
+// e-mail-less: ineligible on both sides, and the canonical exclusions of ALT-01-B survive the re-issue
+for (const needle of ["'status','INELIGIBLE','reasons',array_append(reasons,'EMAIL_UNAVAILABLE_OR_INVALID')", "reasons:=array_append(reasons,'MAILBOX_UNDELIVERABLE')",
+  "reasons:=array_append(reasons,'EXCLUDED_IN_CHAIN')", "'MAILBOX_EVIDENCE_INCONSISTENT'"]) assert.ok(read(FILES[7]).includes(needle), `effective eligibility changed: ${needle}`);
+assert.ok(reader.includes("if (emailUnavailable !== (c.email === null)) return defer(\"CANONICAL_SNAPSHOT_INVALID\");"), "reader changed: e-mail-less rule");
 // ALT-01-C: the EFFECTIVE SQL evaluator is the one re-issued by C. The policy itself stays defined (and asserted) on FILES[4].
 const effective = read(FILES[6]);
 for (const needle of ["lower(v_role) in ('editor','editorial director','editor in chief')", "lower(v_role) = 'marketing manager'", "'^(info|contact|hello|support)@'",
