@@ -26,6 +26,7 @@ export type BacklinkAutonomyProgress = {
   validation?: BacklinkContactValidationTaskResult;
   mailboxVerification?: BacklinkMailboxVerificationTaskResult;
   contactFormPrepare?: BacklinkContactFormPrepareTaskResult;
+  campaignPrepare?: { outcome: "completed" | "manual_review" | "blocked"; campaignId?: string | null; reasons: readonly string[] };
 };
 
 export type BacklinkMasterAutonomyOrchestratorInput = {
@@ -113,7 +114,18 @@ function nextTask(input: BacklinkMasterAutonomyOrchestratorInput): CreateAutomat
     if (input.control.campaignApplyAuthorized !== true) return stopped("manual_review", "manual_review", "CAMPAIGN_APPLY_AUTHORIZATION_REQUIRED");
     return buildNextDownstreamTask({ ...common, stage: "campaign_prepare" });
   }
-  if (input.progress.stage === "campaign_prepare") return buildNextDownstreamTask({ ...common, stage: "draft_prepare" });
+  if (input.progress.stage === "campaign_prepare") {
+    // Fail-closed: a draft task is created only from an explicit, valid, completed campaign result carrying a campaign id.
+    const campaign: unknown = input.progress.campaignPrepare;
+    if (typeof campaign !== "object" || campaign === null) return stopped("blocked", "blocked", "CAMPAIGN_PREPARE_RESULT_MISSING");
+    const result = campaign as { outcome?: unknown; campaignId?: unknown; reasons?: unknown };
+    const reason = Array.isArray(result.reasons) && typeof result.reasons[0] === "string" && result.reasons[0].length > 0 ? result.reasons[0] : null;
+    if (result.outcome === "manual_review") return stopped("manual_review", "manual_review", reason ?? "CAMPAIGN_PREPARE_MANUAL_REVIEW");
+    if (result.outcome === "blocked") return stopped("blocked", "blocked", reason ?? "CAMPAIGN_PREPARE_BLOCKED");
+    if (result.outcome !== "completed") return stopped("blocked", "blocked", "CAMPAIGN_PREPARE_RESULT_INVALID");
+    if (typeof result.campaignId !== "string" || result.campaignId.trim().length === 0) return stopped("blocked", "blocked", "CAMPAIGN_PREPARE_CAMPAIGN_MISSING");
+    return buildNextDownstreamTask({ ...common, stage: "draft_prepare" });
+  }
   if (input.progress.stage === "draft_prepare") return buildNextDownstreamTask({ ...common, stage: "outreach_decision" });
   if (input.progress.stage === "contact_form_prepare") {
     const prepared = input.progress.contactFormPrepare;

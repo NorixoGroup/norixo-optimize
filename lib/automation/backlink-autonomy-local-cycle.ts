@@ -94,7 +94,7 @@ export async function runBacklinkAutonomyCycle(input: {
     if (dispatched.taskKind === "backlinks.campaign_prepare") {
       if (dispatched.output.outcome !== "completed" || dispatched.output.campaignId == null) return { outcome: dispatched.output.outcome === "manual_review" ? "manual_review" : "blocked", reasonCodes: dispatched.output.reasons, steps: steps + 1, taskIds, readyTransitionRequired: false };
       state = { ...state, campaignId: dispatched.output.campaignId };
-      const next = await runBacklinkAutonomyOrchestrator({ createOrGetTask: input.taskDependencies.createOrGetTask }, { workspaceId: input.workspaceId, runId: input.runId, domainId: input.domainId, opportunityId: input.opportunityId, scheduledAt: input.scheduledAt, mode: input.mode, control: input.control, progress: { stage: "campaign_prepare", completedTaskId: task.id, completedTaskKind: task.taskKind, contactIds: [String((task.input as Record<string, unknown>).contactId)] } });
+      const next = await runBacklinkAutonomyOrchestrator({ createOrGetTask: input.taskDependencies.createOrGetTask }, { workspaceId: input.workspaceId, runId: input.runId, domainId: input.domainId, opportunityId: input.opportunityId, scheduledAt: input.scheduledAt, mode: input.mode, control: input.control, progress: { stage: "campaign_prepare", completedTaskId: task.id, completedTaskKind: task.taskKind, contactIds: [String((task.input as Record<string, unknown>).contactId)], campaignPrepare: dispatched.output } });
       const stopped = terminal(next, steps + 1, taskIds); if (stopped != null) return stopped;
       continue;
     }

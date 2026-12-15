@@ -50,7 +50,9 @@ export async function runOneBacklinkAutonomyWorkerTask(deps: BacklinkAutonomyWor
       try { await deps.heartbeatTask({ workspaceId: task.workspaceId, taskId: task.id, workerId: input.workerId, heartbeatAt: input.at, leaseDurationSeconds: BACKLINK_CONTACT_RESOLUTION_LEASE_SECONDS }); } catch { /* keep the claim lease */ }
     }
     const dependency = await deps.getDependencyOutput(task);
-    const actorUserId = string(record(task.input)?.actorUserId) ?? await deps.getActorUserId({ workspaceId: task.workspaceId, task });
+    // campaign_prepare / draft_prepare act under the database-resolved service actor ONLY: an actor id carried by the task input is never trusted for them.
+    const resolverOnly = task.taskKind === "backlinks.campaign_prepare" || task.taskKind === "backlinks.draft_prepare";
+    const actorUserId = (resolverOnly ? null : string(record(task.input)?.actorUserId)) ?? await deps.getActorUserId({ workspaceId: task.workspaceId, task });
     const actorRequired = task.taskKind === "backlinks.contact_resolution" || task.taskKind === "backlinks.campaign_prepare" || task.taskKind === "backlinks.draft_prepare";
     if (actorRequired && actorUserId == null) { await completeOrThrow(deps, task, input.workerId, input.at, terminalOutput(["AUTONOMY_ACTOR_MISSING"])); return { kind: "terminal", reasonCodes: ["AUTONOMY_ACTOR_MISSING"], taskId: task.id, nextTaskId: null }; }
     const dispatched = await dispatchBacklinkAutonomyTask(deps, { task, mode: "apply", control, state: { actorUserId: actorUserId ?? "", campaignId: string(dependency?.campaignId) ?? undefined, outreachId: string(dependency?.outreachId) ?? undefined, channel: (dependency?.channel === "email" || dependency?.channel === "contact_form" || dependency?.channel === "linkedin") ? dependency.channel : "email" } });
@@ -74,7 +76,8 @@ export async function runOneBacklinkAutonomyWorkerTask(deps: BacklinkAutonomyWor
     const validation = dispatched.taskKind === "backlinks.contact_validation" ? dispatched.output : undefined;
     const mailboxVerification = dispatched.taskKind === "backlinks.mailbox_verification" ? dispatched.output : undefined;
     const contactFormPrepare = dispatched.taskKind === "backlinks.contact_form_prepare" ? dispatched.output : undefined;
-    const next = await runBacklinkAutonomyOrchestrator({ createOrGetTask: deps.createOrGetTask }, { workspaceId: task.workspaceId, runId: task.runId, domainId: string(record(task.input)?.domainId) ?? "", opportunityId: string(record(task.input)?.opportunityId) ?? "", scheduledAt: input.at, mode: "apply", control, progress: { stage, completedTaskId: task.id, completedTaskKind: task.taskKind, contactIds, decision, validation, mailboxVerification, contactFormPrepare } });
+    const campaignPrepare = dispatched.taskKind === "backlinks.campaign_prepare" ? dispatched.output : undefined;
+    const next = await runBacklinkAutonomyOrchestrator({ createOrGetTask: deps.createOrGetTask }, { workspaceId: task.workspaceId, runId: task.runId, domainId: string(record(task.input)?.domainId) ?? "", opportunityId: string(record(task.input)?.opportunityId) ?? "", scheduledAt: input.at, mode: "apply", control, progress: { stage, completedTaskId: task.id, completedTaskKind: task.taskKind, contactIds, decision, validation, mailboxVerification, contactFormPrepare, campaignPrepare } });
     if (next.outcome === "task_created" || next.outcome === "task_existing") {
       await completeOrThrow(deps, task, input.workerId, input.at, JSON.parse(JSON.stringify(dispatched.output)) as Json);
       return { kind: "completed", reasonCodes: evidenceReasons, taskId: task.id, nextTaskId: next.taskId };

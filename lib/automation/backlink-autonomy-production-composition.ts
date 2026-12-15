@@ -1,3 +1,4 @@
+import { BacklinkCampaignPreparationUnavailableError } from "./backlink-downstream-task-handlers";
 import { createSupabaseAdminClient } from "@/lib/supabase-admin";
 import { BacklinkRepositoryError } from "@/lib/backlinks/repositories/errors";
 import { getBacklinkDomainById } from "@/lib/backlinks/repositories/domainsRepository";
@@ -593,7 +594,6 @@ function openProductionAutoContactAccess(client: ReturnType<typeof createSupabas
 }
 
 function blockedHandlers(client: ReturnType<typeof createSupabaseAdminClient>): BacklinkAutonomyDispatcherDependencies {
-  const unavailable = async () => { throw new Error("BACKLINK_AUTONOMY_DOWNSTREAM_NOT_CONFIGURED"); };
   const recordObservations = createContactObservationRecorderFromEnv();
   return {
     resolution: {
@@ -666,7 +666,7 @@ function blockedHandlers(client: ReturnType<typeof createSupabaseAdminClient>): 
        * fail-closed here. Existing campaign memberships can proceed
        * idempotently; autonomous creation is not introduced by this patch.
        */
-      prepareCampaign: unavailable,
+      prepareCampaign: async () => { throw new BacklinkCampaignPreparationUnavailableError(); },
     },
 
     draft: {
