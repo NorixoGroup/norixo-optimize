@@ -23,6 +23,19 @@ export type CampaignPrepareTaskDependencies = {
   /** Adapter for canonical campaign creation/membership apply; never supplied by production composition here. */
   prepareCampaign: (input: { workspaceId: string; actorUserId: string; opportunityId: string; contactId: string; confirm: true }) => Promise<{ campaignId: string; disposition: "created" | "existing"; membershipStatus: string }>;
 };
+/**
+ * Thrown by a prepareCampaign adapter that is deliberately not wired. It is a
+ * fail-closed signal (no campaign is created) that must end in manual review,
+ * never in a retry loop or a dead letter.
+ */
+export class BacklinkCampaignPreparationUnavailableError extends Error {
+  readonly code = "CAMPAIGN_PREPARATION_UNAVAILABLE" as const;
+  constructor() {
+    super("CAMPAIGN_PREPARATION_UNAVAILABLE");
+    this.name = "BacklinkCampaignPreparationUnavailableError";
+  }
+}
+
 export type CampaignPrepareTaskResult = { outcome: "completed" | "manual_review" | "blocked"; campaignId: string | null; membershipStatus: string | null; reasons: readonly string[] };
 
 export async function executeBacklinkCampaignPrepareTask(deps: CampaignPrepareTaskDependencies, input: CampaignPrepareTaskInput): Promise<CampaignPrepareTaskResult> {
@@ -32,7 +45,13 @@ export async function executeBacklinkCampaignPrepareTask(deps: CampaignPrepareTa
   const existing = await deps.findCampaignMembership({ workspaceId: input.workspaceId, opportunityId: input.opportunityId });
   if (existing != null) return { outcome: "completed", campaignId: existing.campaignId, membershipStatus: existing.membershipStatus, reasons: ["EXISTING_CAMPAIGN_MEMBERSHIP"] };
   if (input.campaignPreparationConfirmed !== true) return { outcome: "manual_review", campaignId: null, membershipStatus: null, reasons: ["CAMPAIGN_APPLY_CONFIRMATION_REQUIRED"] };
-  const prepared = await deps.prepareCampaign({ workspaceId: input.workspaceId, actorUserId: input.actorUserId, opportunityId: input.opportunityId, contactId: input.contactId, confirm: true });
+  let prepared: Awaited<ReturnType<CampaignPrepareTaskDependencies["prepareCampaign"]>>;
+  try {
+    prepared = await deps.prepareCampaign({ workspaceId: input.workspaceId, actorUserId: input.actorUserId, opportunityId: input.opportunityId, contactId: input.contactId, confirm: true });
+  } catch (error) {
+    if (error instanceof BacklinkCampaignPreparationUnavailableError) return { outcome: "manual_review", campaignId: null, membershipStatus: null, reasons: [error.code] };
+    throw error;
+  }
   return { outcome: "completed", campaignId: prepared.campaignId, membershipStatus: prepared.membershipStatus, reasons: [prepared.disposition === "created" ? "CAMPAIGN_PREPARED" : "EXISTING_CAMPAIGN_MEMBERSHIP"] };
 }
 
