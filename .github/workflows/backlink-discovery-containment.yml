@@ -1,0 +1,53 @@
+name: Discovery intake containment (PostgreSQL 17)
+
+# Test only: no deployment, no secret, no remote database.
+# Path-filtered: do NOT mark it as a required status check as is (a pull request outside these paths would wait for it forever).
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "supabase/migrations/**"
+      - "scripts/backlink-discovery-intake-containment-*"
+      - "scripts/backlinks-g4-m5-rls-test-harness/0[12]_*.sql"
+      - "scripts/audit-entitlement-test-harness/02_bootstrap_pre_migration_schema.sql"
+      - ".github/workflows/backlink-discovery-containment.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  discovery-containment:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Static containment guard
+        run: node scripts/backlink-discovery-intake-containment-smoke.mjs
+
+      - name: Install PostgreSQL 17 from the signed PGDG repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends ca-certificates curl
+          sudo install -d -m 0755 /usr/share/postgresql-common/pgdg
+          sudo curl --fail --silent --show-error --location \
+            --output /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          . /etc/os-release
+          printf 'Types: deb\nURIs: https://apt.postgresql.org/pub/repos/apt\nSuites: %s-pgdg\nComponents: main\nArchitectures: %s\nSigned-By: /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc\n' \
+            "$VERSION_CODENAME" "$(dpkg --print-architecture)" | \
+            sudo tee /etc/apt/sources.list.d/pgdg.sources >/dev/null
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends postgresql-17 postgresql-client-17
+
+      - name: Run the isolated containment harness
+        shell: bash
+        env:
+          PG_BIN: /usr/lib/postgresql/17/bin
+          HARNESS_LOCALE: C.UTF-8
+        run: bash scripts/backlink-discovery-intake-containment-postgres-harness.sh
